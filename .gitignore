@@ -23,3 +23,6 @@ gen-lang-client-*.json
 Thumbs.db
 *.tmp
 __pycache__/
+
+# 项目提示词：本地维护、不进版本库（上游无同名文件，避免 pull 覆盖或冲突）
+AGENTS.md

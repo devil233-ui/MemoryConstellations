@@ -18,8 +18,6 @@ const { WORLD_CONTEXT } = require('./worldContext');
 const { renderTagSpecForPrompt } = require('./tagRouting');
 const { hashFragmentContent } = require('../utils/text');
 const { normalizeEmotionalWeight } = require('../utils/emotionalWeight');
-const { spawn } = require('child_process');
-const path = require('path');
 
 function normalizeTitleKey(text) {
     return String(text || '').normalize('NFKC').toLowerCase()
@@ -62,74 +60,60 @@ function truncatedContentContextReason(content) {
     return TRUNCATED_TAIL_RE.test(text) ? 'content_truncated_tail' : null;
 }
 
-// 将新写入的 fragments 自动索引到 ChromaDB
-function indexNewFragments(fragmentIds) {
-    return new Promise((resolve, reject) => {
-        if (!fragmentIds || fragmentIds.length === 0) return resolve(0);
+// 将新写入的 fragments 自动索引到向量库（chroma-lite 的 /index_batch）
+// 旧实现 spawn venv/bin/python + chroma_helper.py；本机没有该 venv，且子进程的 'error'
+// 事件未监听时 ENOENT 会直接把整个 MC 进程带走（fail-loud），所以改走 HTTP。
+async function indexNewFragments(fragmentIds) {
+    if (!fragmentIds || fragmentIds.length === 0) return 0;
 
-        const db = getDb();
-        const placeholders = fragmentIds.map(() => '?').join(',');
-        const fragments = db.prepare(`
-            SELECT id, type, entity, content, emotional_weight, source, source_date
-            FROM memory_fragments WHERE id IN (${placeholders})
-        `).all(...fragmentIds);
+    const db = getDb();
+    const placeholders = fragmentIds.map(() => '?').join(',');
+    const fragments = db.prepare(`
+        SELECT id, type, entity, content, emotional_weight, source, source_date
+        FROM memory_fragments WHERE id IN (${placeholders})
+    `).all(...fragmentIds);
 
-        const items = fragments.map(f => ({
-            id: `fragment_${f.id}`,
-            text: `${f.entity}: ${f.content}`,
-            metadata: {
-                type: f.type,
-                entity: f.entity,
-                content: f.content,
-                emotional_weight: f.emotional_weight,
-                source: f.source,
-                source_date: f.source_date,
-            }
-        }));
+    const items = fragments.map(f => ({
+        id: `fragment_${f.id}`,
+        text: (() => {
+            const body = String(f.content || "").replace(/\s+/g, " ").trim();
+            const head = `${f.entity}：`;
+            const headAscii = `${f.entity}:`;
+            return body.startsWith(head) || body.startsWith(headAscii) ? body : `${f.entity}: ${body}`;
+        })(),
+        metadata: {
+            type: f.type,
+            entity: f.entity,
+            content: f.content,
+            emotional_weight: f.emotional_weight,
+            source: f.source,
+            source_date: f.source_date,
+        }
+    }));
 
-        const python = spawn(path.join(__dirname, '..', 'venv', 'bin', 'python'), [
-            path.join(__dirname, '..', 'chroma_helper.py'),
-            'index_batch',
-            JSON.stringify({ items })
-        ]);
+    try {
+        const result = await chromaDBOperation('index_batch', { items });
+        const update = db.prepare('UPDATE memory_fragments SET chroma_id = ? WHERE id = ?');
+        const duplicates = Array.isArray(result.duplicates) ? result.duplicates : [];
+        const dupIds = new Set(duplicates.map(d => String(d.new_id)));
 
-        let stdout = '';
-        python.stdout.on('data', (d) => stdout += d.toString());
-        python.stderr.on('data', (d) => console.error('[Scribe] Chroma index error:', d.toString()));
-        python.on('close', (code) => {
-            if (code === 0) {
-                try {
-                    const result = JSON.parse(stdout);
-                    // 更新 chroma_id
-                    const update = db.prepare('UPDATE memory_fragments SET chroma_id = ? WHERE id = ?');
-                    for (const item of items) {
-                        update.run(item.id, item.id.replace('fragment_', ''));
-                    }
-                    console.log(`[Scribe] ChromaDB indexed ${result.indexed} new fragments`);
+        for (const item of items) {
+            if (dupIds.has(item.id)) continue;
+            update.run(item.id, Number(item.id.replace('fragment_', '')));
+        }
+        for (const d of duplicates) {
+            update.run(`dup_of_${d.existing_id}`, Number(String(d.new_id).replace('fragment_', '')));
+            console.log(`[Curator] 重复跳过: ${d.new_id} ≈ ${d.existing_id} (sim=${d.similarity})`);
+            console.log(`  new: ${d.new_preview}`);
+            console.log(`  old: ${d.existing_preview}`);
+        }
 
-                    // 处理重复项：标记 chroma_id 指向已存在的记忆
-                    if (result.duplicates?.length > 0) {
-                        for (const d of result.duplicates) {
-                            const newRawId = d.new_id.replace('fragment_', '');
-                            db.prepare('UPDATE memory_fragments SET chroma_id = ? WHERE id = ?')
-                                .run(`dup_of_${d.existing_id}`, newRawId);
-                            console.log(`[Curator] 重复跳过: ${d.new_id} ≈ ${d.existing_id} (sim=${d.similarity})`);
-                            console.log(`  new: ${d.new_preview}`);
-                            console.log(`  old: ${d.existing_preview}`);
-                        }
-                    }
-
-                    resolve(result.indexed);
-                } catch (e) {
-                    console.error('[Scribe] Chroma index parse error:', e.message);
-                    resolve(0);
-                }
-            } else {
-                console.error(`[Scribe] Chroma index failed (exit ${code})`);
-                resolve(0);
-            }
-        });
-    });
+        console.log(`[Scribe] 向量索引完成: ${result.indexed ?? (items.length - dupIds.size)} 条入库，重复跳过 ${duplicates.length} 条`);
+        return result.indexed ?? 0;
+    } catch (e) {
+        console.error('[Scribe] 向量索引失败（碎片已入库，不影响后续）:', e.message);
+        return 0;
+    }
 }
 
 const SCRIBE_CONFIG = {
@@ -180,7 +164,7 @@ ${WORLD_CONTEXT}
 - **preference**: ${USER.name}自己明确说出的好恶。
   * **正面偏好判定铁律**：必须是其原话里有「喜欢/讨厌/一直/每次都/受不了/超爱/从来不吃/好吃/太爽了」这类**明确正面评价词**或频率词。**单次行为绝不等于偏好**——${USER.name}某天吃了午饭、外卖、某家快餐，如果在原话中没有上述明确的正面评价，**绝对禁止**写成"${USER.name}喜欢吃XX"（这种无正面评价的单次行为一律归为 event）。
   * **负面偏好判定铁律**：如果原话中包含「不喜欢/受不了/难吃/踩雷」，哪怕只提了一次，也**必须**立刻记为偏好（preference）——人在讨厌的事上不会装。
-  * **局部吐槽与单次评价边界**：当${USER.name}仍在积极体验某部作品/活动的过程中，仅因某个具体剧情分支、局部机制或新得知的设定细节随口吐槽（哪怕带有夸张修辞），必须把具体触发条件写入正文，按 `reflection` 或 `event` 记录，**严禁升格为针对整体对象的稳定 preference**。
+  * **局部吐槽与单次评价边界**：当${USER.name}仍在积极体验某部作品/活动的过程中，仅因某个具体剧情分支、局部机制或新得知的设定细节随口吐槽（哪怕带有夸张修辞），必须把具体触发条件写入正文，按 \`reflection\` 或 \`event\` 记录，**严禁升格为针对整体对象的稳定 preference**。
 - **event**: 已经发生的事。必须是${USER.name}明确表示**已经完成或正在发生**的行为。
   * **特殊高优场景（媒体消费事件）**：${USER.name}表达「我开始看XX」「我第一次看XX」「开始玩XX游戏」「听了XX歌」等——已经开始/完成的行为，属于 event。
   * **消费进度更新**：${USER.name}提及追剧/看书/游戏进度（如"看到第X集了""通关了"）也属于 event。
