@@ -32,9 +32,43 @@ const FTS5_ONLY_PENALTY = 0.7;      // FTS5单字匹配无向量交叉验证 →
 // 新颖度惩罚：被访问越多次的碎片越往后让，防止通用碎片污染所有查询
 // read_count=0→1.0, 35→0.46, 100→0.33, 500→0.27, 1000→0.25
 // 真正的通用碎片(500+)受影响较大，一般热门(100-)不误伤
+// 2026-12-03: 加保底。原式对被反复想起的核心老记忆压到 0.35 以下，与时间衰减连乘后
+// 直接跌破 MIN_COMBINED_SCORE（实测「白米饭」命中 0.0015～0.0020 < 0.005 被整条丢掉）
+const NOVELTY_FLOOR = 0.65;
 function noveltyPenalty(readCount) {
   if (!readCount || readCount <= 1) return 1.0;
-  return 1 / (1 + Math.log10(readCount + 1));
+  return Math.max(NOVELTY_FLOOR, 1 / (1 + Math.log10(readCount + 1)));
+}
+
+// ── 精确实词命中 ───────────────────────────────────────────────
+// 线上的 recall query 是整句（mc-inject 的 minChars=8），不可能整串出现在正文里，
+// 所以把 query 切成 2～4 字的 CJK 片段，任一 3 字以上片段（或短 query 的 2 字片段）
+// 出现在正文里，就算「正文确实提到了这个词」。
+function exactTerms(query) {
+  const segs = String(query || '').match(/[一-鿿㐀-䶿豈-﫿]{2,}/g) || [];
+  const totalCJK = (String(query || '').match(/[一-鿿㐀-䶿豈-﫿]/g) || []).length;
+  const out = new Set();
+  for (const seg of segs) {
+    for (let n = 2; n <= 4; n++) {
+      for (let i = 0; i + n <= seg.length; i++) {
+        const w = seg.slice(i, i + n);
+        if (CJK_STOP_CHARS.has(w[0]) || CJK_STOP_CHARS.has(w[w.length - 1])) continue;
+        // 2 字片段只在 query 本身很短时才算数，避免「还是」「今晚」这类通用组合误放行
+        if (w.length === 2 && totalCJK > 3) continue;
+        out.add(w);
+      }
+    }
+  }
+  return [...out].sort((a, b) => b.length - a.length);
+}
+
+function exactHit(content, query) {
+  const text = String(content || '');
+  if (!text) return false;
+  for (const t of exactTerms(query)) {
+    if (text.includes(t)) return true;
+  }
+  return false;
 }
 
 function daysAgo(dateLabel) {
@@ -365,10 +399,15 @@ async function searchHybrid(userMessage, limit = 6) {
 
   // 添加实体聚合排名（固定中位 RRF，约等于 FTS5 rank 3-5）
   // 实体时间线是"关于这个人的所有碎片"，不是语义匹配——给中等权重，不冲淡主检索
+  // 2026-12-03: 加相关性门——实体命中但正文没提到 query 的词时只给一半权重，
+  // 否则「搜白米饭」会被鲸屿的最新事件流水整屏占满（实测 8 条里 6 条如此）
   const ENTITY_RRF_RANK = 4;  // 虚拟排名，rrf = 1/(60+4+1) ≈ 0.015
+  let entityUnrelated = 0;
   entityResults.forEach((item, i) => {
     const key = `${item.source_table}-${item.id}`;
-    const rrf = 1 / (kRRF + ENTITY_RRF_RANK + i);
+    const related = exactHit(item.content, userMessage);
+    if (!related) entityUnrelated++;
+    const rrf = (1 / (kRRF + ENTITY_RRF_RANK + i)) * (related ? 1.0 : 0.5);
     rrfScores.set(key, (rrfScores.get(key) || 0) + rrf);
     if (!itemMap.has(key)) {
       itemMap.set(key, {
@@ -457,33 +496,66 @@ async function searchHybrid(userMessage, limit = 6) {
         : isEntity ? 'ENTITY'
         : ftsRank >= 0 ? 'FTS5' : 'VEC';
       // FTS5单字索引太松散，无向量交叉验证 → 降权（fact意图不需要交叉验证）
-      if (source === 'FTS5' && intent !== 'fact') {
+      // 但正文里确实出现了 query 的实词时，这条命中不是「单字碰巧」，不降权
+      const exact = exactHit(item.content, userMessage);
+      if (source === 'FTS5' && intent !== 'fact' && !exact) {
         rrf *= FTS5_ONLY_PENALTY;
         source = 'FTS5*';
       }
-      return { ...item, _rrf: rrf, _confidence: confidence, _source: source };
+      if (exact && (confidence === 'low' || confidence === 'medium')) confidence = 'high';
+      return { ...item, _rrf: rrf, _confidence: confidence, _source: source, _exact: exact };
     });
 
   // 时间衰减（分段：前3天新鲜度主导，3天后情绪主导）+ 重要性 + 新颖度
+  const EPISODE_MAX_PER_RECALL = 2;   // 沉淀层每轮最多 2 条，别把碎片名额吃光
+  const ENTITY_MAX_PER_RECALL = 2;    // 实体时间线同理
   const decayed = ranked.map(item => {
     const dateForDecay = item._created_at || item.date_label;
     const days = daysAgo(dateForDecay);
     const ew = normalizeEmotionalWeight(item.emotional_weight);
+    const isEpisode = item.source_table === 'memory';
     const actualDays = intent === 'long_term' ? days * 0.4 : days;  // long_term 意图下时间走得慢
-    const decay = segmentedDecay(actualDays, ew);
+    // 沉淀层已有 EPISODE_BOOST，时间衰减再减半；否则永远被新鲜碎片压住
+    const decay = segmentedDecay(isEpisode ? actualDays * 0.5 : actualDays, ew);
     const importance = 0.4 + ew * 0.6;
-    const novelty = noveltyPenalty(item._read_count || 0);
+    // episode 不挨 read_count 惩罚：它每轮都会被访问，惩罚等于自我封印
+    const novelty = isEpisode ? 1.0 : noveltyPenalty(item._read_count || 0);
     const wmBoost = boostMap.get(`${item.source_table}-${item.id}`) || 1.0;
     // 时效加权：语义相近时，新记忆优先。≤1天的×1.3，≤3天×1.15，≤7天×1.05，之后无加成
     const recencyBoost = days <= 1 ? 1.3 : days <= 3 ? 1.15 : days <= 7 ? 1.05 : 1.0;
     const combinedScore = item._rrf * decay * importance * novelty * wmBoost * recencyBoost;
     return { ...item, _rrf: combinedScore, _decay: decay, _importance: importance, _novelty: novelty, _daysAgo: Math.round(days), _wmBoost: wmBoost, _recencyBoost: recencyBoost };
   })
-  .filter(item => item._rrf >= MIN_COMBINED_SCORE)
+  // 精确命中的碎片不因"越用越旧"被整条丢掉，但也不能无限兜底
+  .filter(item => item._rrf >= MIN_COMBINED_SCORE || (item._exact && item._rrf >= MIN_COMBINED_SCORE / 4))
   .sort((a, b) => b._rrf - a._rrf);
 
-  // 直接取 top-N，不强制保留向量结果（让质量说话，不做多样性配额）
-  const finalResults = decayed.slice(0, limit);
+  // 取 top-N，但给沉淀层与实体时间线各自设配额（质量存疑时用精确命中兜底）
+  const picked = [];
+  let episodeCount = 0;
+  let entityCount = 0;
+  for (const item of decayed) {
+    if (picked.length >= limit) break;
+    if (item.source_table === 'memory' && episodeCount >= EPISODE_MAX_PER_RECALL) continue;
+    if (item._entity_id != null && entityCount >= ENTITY_MAX_PER_RECALL) continue;
+    picked.push(item);
+    if (item.source_table === 'memory') episodeCount++;
+    if (item._entity_id != null) entityCount++;
+  }
+  if (picked.length >= limit) {
+    const hasExactFragment = picked.some(p => p._exact && p.source_table === 'fragment');
+    if (!hasExactFragment) {
+      const bestExact = decayed.find(it => it._exact && it.source_table === 'fragment' && !picked.includes(it));
+      if (bestExact) {
+        picked[picked.length - 1] = bestExact;
+        console.log(`Hybrid: 精确命中兜底 → 换上 #${bestExact.id}`);
+      }
+    }
+  }
+  if (entityUnrelated > 0) {
+    console.log(`Hybrid: 实体时间线降权 ${entityUnrelated}/${entityResults.length} 条（正文未提及 query 实词）`);
+  }
+  const finalResults = picked;
 
   // 随机浮现（Ombre Brain 启发）：检索结果太少时，偶尔「突然想起」无关的旧事
   // 让从未被召回过的记忆也有机会浮出水面，模拟真人没来由的联想
@@ -556,9 +628,15 @@ function computePermission(f) {
 
   if (f._isFloated) return '仅联想';
   if (days >= 90) return '仅联想';
+  // 2026-12-03: 分档放宽。原文要求 confidence=high && days<30 && source=BOTH 才算可引用，
+  // 结果「命中了 query 实词的老记忆」和「整合过的 episode」也永远顶着需谨慎，
+  // 等于给模型灌输「这些记忆都不可信」。
+  if (f._exact) return '可引用';                      // 正文确实提到 query 的实词
+  if (f.source_table === 'memory') return '可引用';    // 沉淀层：已整合的 episode
   if (conf === 'low') return '仅联想';
   if (conf === 'high' && days < 30 && src === 'BOTH') return '可引用';
-  // medium confidence, or 30-90 days, or single-source
+  if (src === 'BOTH') return '可引用';                 // 关键词+向量交叉命中，30~90 天
+  // medium confidence, 或单路命中
   return '需谨慎';
 }
 
@@ -672,6 +750,25 @@ function formatHybridContext(fragments) {
   }
 
   // v5.5: 跨人物告警——同一轮注入涉及 >=2 个 person 实体时提醒模型不要混为一谈
+  // 2026-12-03: 实体聚合命中时，附一句该星座的 overview/judgment（截断），
+  // 让「这个人的整体印象」进入上下文，而不是只有一条条零散事件
+  const briefIds = [...new Set((fragments || []).filter(f => f._entity_id != null).map(f => f._entity_id))].slice(0, 2);
+  if (briefIds.length > 0) {
+    try {
+      const rows = db.prepare(`SELECT name, overview, judgment FROM entity_profiles WHERE id IN (${briefIds.map(() => '?').join(',')})`).all(...briefIds);
+      for (const r of rows) {
+        const ovRaw = String(r.overview || '').trim();
+        const jdRaw = String(r.judgment || '').trim();
+        const ov = ovRaw.length > 120 ? ovRaw.slice(0, 120) + '…' : ovRaw;
+        const jd = jdRaw.length > 80 ? jdRaw.slice(0, 80) + '…' : jdRaw;
+        if (!ov && !jd) continue;
+        output.push(`【${r.name} · 星座印象】${ov}${jd ? `（判断：${jd}）` : ''}`);
+      }
+    } catch (e) {
+      console.error('Hybrid: 星座印象取数失败:', e.message);
+    }
+  }
+
   if (personEntities.length >= 2) {
     output.push(`\n⚠️ 以上记忆涉及不同的人（${personEntities.join('、')}），不要混为一谈。`);
   }
