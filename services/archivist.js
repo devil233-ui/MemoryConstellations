@@ -117,9 +117,10 @@ const MIN_GAP_CONSOLIDATE = 6 * 60 * 60 * 1000;          // 碎片→叙事合�
 // 内存闸：读 MemAvailable（含可回收页缓存），不是 os.freemem()。
 // 旧口径在这台 3.8GB 机器上恒在 100~250MB，1200MB 的门槛从未满足过——
 // 日志里 7503 次「内存不足，跳过深度整合周期」，深度循环长期等于不存在。
-// 默认值按本机定：进程可用 200MB 放行；换机器用环境变量覆盖。
-const MIN_FREE_MEMORY_MB = Number(process.env.MEMORY_MIN_FREE_MB || 200);
-const MEMORY_CHECK_GRACE_MB = Number(process.env.MEMORY_CHECK_GRACE_MB || 120);
+// 默认值按本机实测定：MemAvailable 长期在 120~290MB 之间波动（早期阈值 1200MB 永不可达；
+// 200MB 在峰值期也会误挡），这里只拦真正的枯竭，真正的兜底交给 earlyoom。
+const MIN_FREE_MEMORY_MB = Number(process.env.MEMORY_MIN_FREE_MB || 100);
+const MEMORY_CHECK_GRACE_MB = Number(process.env.MEMORY_CHECK_GRACE_MB || 60);
 
 // ═══════════════════════════════════════════════════════
 // Agent State
