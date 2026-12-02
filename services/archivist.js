@@ -10,6 +10,7 @@
 // =================================================================
 
 const os = require('os');
+const crypto = require('crypto');
 const EventEmitter = require('events');
 const { getDb } = require('../database');
 const { callLLM } = require('./llm');
@@ -4216,15 +4217,55 @@ async function clusterObservations() {
     return { matched: result.matched ?? result.clustered ?? 0, newPatterns: 0 };
 }
 
-const CATEGORY_CONSOLIDATE_MAX_FRAGS = 30;   // max fragments to fetch per category
+const CATEGORY_CONSOLIDATE_FRESH_FRAGS = 15;    // 每轮取最新的 N 条：刚发生的事尽快成叙事
+const CATEGORY_CONSOLIDATE_BACKLOG_FRAGS = 15;  // 每轮再从最旧的 active 碎片取 N 条：滚雪球清历史积压
+const CATEGORY_CONSOLIDATE_MAX_FRAGS = CATEGORY_CONSOLIDATE_FRESH_FRAGS + CATEGORY_CONSOLIDATE_BACKLOG_FRAGS;
+
+// episode 内容指纹：同一实体重复合并同一段文本时不重复落库。
+// v5.12 的「共享碎片实体同步」不受影响——那是不同 entity_id 的独立行，本就该各有一份。
+function episodeContentHash(content) {
+    return crypto.createHash('sha256').update(String(content || ''), 'utf8').digest('hex');
+}
+
+function insertEpisodeIfNew(db, { entityId, title, content, weight, validFrom, sourceMsgIds, hash }) {
+    const dup = db.prepare(`
+        SELECT id FROM memories
+        WHERE entity_id = ? AND layer = 'episode' AND IFNULL(status, '') <> 'archived'
+          AND (content_hash = ? OR content = ?)
+        LIMIT 1
+    `).get(entityId, hash, content);
+    if (dup) return { id: dup.id, inserted: false };
+    const info = db.prepare(`
+        INSERT INTO memories (title, content, weight, valid_from, status, source_msg_ids, entity_id, layer, consolidation_type, content_hash, created_at, updated_at)
+        VALUES (?, ?, ?, ?, 'permanent', ?, ?, 'episode', 'standard', ?, datetime('now'), datetime('now'))
+    `).run(title, content, weight, validFrom, sourceMsgIds, entityId, hash);
+    return { id: info.lastInsertRowid, inserted: true };
+}
+
+async function indexEpisodeToChroma(memoryId, content, entityId) {
+    try {
+        const { chromaDBOperation } = require('./memory');
+        const idxResult = await chromaDBOperation('index_batch', {
+            items: [{ id: `memory_${memoryId}`, text: content, metadata: { source: 'archivist_consolidate', entity_id: entityId } }]
+        });
+        const chromaId = idxResult.indexed > 0 ? `memory_${memoryId}`
+            : (idxResult.duplicates?.length > 0 ? `dup_of_${idxResult.duplicates[0].existing_id}` : null);
+        if (chromaId) {
+            getDb().prepare('UPDATE memories SET chroma_id = ? WHERE id = ?').run(chromaId, memoryId);
+        }
+    } catch (e) {
+        console.error('[Archivist] consolidateCategory ChromaDB index failed:', e.message);
+    }
+}
 
 async function consolidateCategory() {
     if (modernProtocolEnabled()) return { consolidated: 0, skipped: true, reason: 'modern_memory_protocol' };
     const db = getDb();
 
-    // v5.3: 从 entity_profiles 星座读取（替代旧的 memory_ontology 知识树）
-    // 跳过 用户/AI（碎片太多，每次取30条无法覆盖）和聚合实体
-    const CONSOLIDATE_SKIP = [USER.name, AI.name, '音乐', '共读'];
+    // 跳过 AI 自身与聚合实体。用户(devil)已于 2026-12-03 解禁：
+    // 旧的跳过理由是「碎片太多，每次取 30 条覆盖不到」，现由「新鲜+积压两个窗口」与
+    // 「合并过的碎片翻 consolidated 自动退出候选」共同解决。
+    const CONSOLIDATE_SKIP = [AI.name, '音乐', '共读'];
     const CONSOLIDATE_SKIP_PH = CONSOLIDATE_SKIP.map(() => '?').join(',');
 
     const candidates = db.prepare(`
@@ -4252,16 +4293,30 @@ async function consolidateCategory() {
 
         categoriesProcessed++;
 
-        // Fetch active fragments linked to this constellation
-        const fragments = db.prepare(`
+        // Fetch active fragments linked to this constellation.
+        // 两个窗口各取一半：最新 N 条（新叙事不被积压堵住）+ 最旧 N 条（历史积压逐轮清）。
+        // 只认 active —— 合并过的碎片已翻成 consolidated，自动退出候选。
+        const fetchFrags = (order, limit) => db.prepare(`
             SELECT mf.id, mf.content, mf.emotional_weight, mf.source, mf.source_date,
                    mf.source_msg_ids, mf.entity, mf.created_at
             FROM memory_fragments mf
             JOIN fragment_entities fe ON fe.fragment_id = mf.id
             WHERE fe.entity_id = ? AND mf.status = 'active'
-            ORDER BY mf.created_at DESC
+            ORDER BY mf.created_at ${order}, mf.id ${order}
             LIMIT ?
-        `).all(cat.id, CATEGORY_CONSOLIDATE_MAX_FRAGS);
+        `).all(cat.id, limit);
+
+        const seenIds = new Set();
+        const fragments = [];
+        for (const f of [
+            ...fetchFrags('DESC', CATEGORY_CONSOLIDATE_FRESH_FRAGS),
+            ...fetchFrags('ASC', CATEGORY_CONSOLIDATE_BACKLOG_FRAGS),
+        ]) {
+            if (seenIds.has(f.id)) continue;
+            seenIds.add(f.id);
+            fragments.push(f);
+        }
+        fragments.sort((a, b) => String(a.created_at || '').localeCompare(String(b.created_at || '')) || a.id - b.id);
 
         if (fragments.length < 3) continue;
 
@@ -4367,35 +4422,24 @@ ${buildLandscapeIndex()}
 
                 const finalDate = cluster.corrected_date || fragments[indices[0]]?.source_date || '';
 
-                // Write to memories table
+                // Write to memories table（同一实体同一则 episode 只落一次）
                 const title = cluster.merged_memory.slice(0, 50);
-                const insert = db.prepare(`
-                    INSERT INTO memories (title, content, weight, valid_from, status, source_msg_ids, entity_id, layer, consolidation_type, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, 'permanent', ?, ?, 'episode', 'standard', datetime('now'), datetime('now'))
-                `);
-                const info = insert.run(
+                const contentHash = episodeContentHash(cluster.merged_memory);
+                const sourceMsgJson = JSON.stringify([...allMsgIds]);
+                const primary = insertEpisodeIfNew(db, {
+                    entityId: cat.id,
                     title,
-                    cluster.merged_memory,
-                    mergedWeight,
-                    finalDate,
-                    JSON.stringify([...allMsgIds]),
-                    cat.id
-                );
-                const memoryId = info.lastInsertRowid;
-
-                // Index to ChromaDB (v5.3: re-enabled for Librarian retrieval)
-                try {
-                    const { chromaDBOperation } = require('./memory');
-                    const idxResult = await chromaDBOperation('index_batch', {
-                        items: [{ id: `memory_${memoryId}`, text: cluster.merged_memory, metadata: { source: 'archivist_consolidate', entity_id: cat.id } }]
-                    });
-                    const chromaId = idxResult.indexed > 0 ? `memory_${memoryId}`
-                        : (idxResult.duplicates?.length > 0 ? `dup_of_${idxResult.duplicates[0].existing_id}` : null);
-                    if (chromaId) {
-                        db.prepare('UPDATE memories SET chroma_id = ? WHERE id = ?').run(chromaId, memoryId);
-                    }
-                } catch (e) {
-                    console.error(`[Archivist] consolidateCategory ChromaDB index failed:`, e.message);
+                    content: cluster.merged_memory,
+                    weight: mergedWeight,
+                    validFrom: finalDate,
+                    sourceMsgIds: sourceMsgJson,
+                    hash: contentHash,
+                });
+                const memoryId = primary.id;
+                if (primary.inserted) {
+                    await indexEpisodeToChroma(memoryId, cluster.merged_memory, cat.id);
+                } else {
+                    console.log(`[Archivist] 星座整合跳过(「${cat.path}」已有同文 episode #${memoryId})`);
                 }
 
                 // v5.12: 共享碎片实体同步 — 碎片可能同时链接到多个entity
@@ -4412,17 +4456,22 @@ ${buildLandscapeIndex()}
                 `).all(...mergedIds, cat.id);
 
                 for (const shared of sharedEntities) {
-                    const sharedInfo = insert.run(
+                    const sharedRes = insertEpisodeIfNew(db, {
+                        entityId: shared.entity_id,
                         title,
-                        cluster.merged_memory,
-                        mergedWeight,
-                        finalDate,
-                        JSON.stringify([...allMsgIds]),
-                        shared.entity_id
-                    );
-                    console.log(`[Archivist] 星座整合 [${shared.name}(${shared.category})]: 共享episode #${sharedInfo.lastInsertRowid} (${shared.shared_count}/${mergedIds.length}个共享碎片, from ${cat.path})`);
+                        content: cluster.merged_memory,
+                        weight: mergedWeight,
+                        validFrom: finalDate,
+                        sourceMsgIds: sourceMsgJson,
+                        hash: contentHash,
+                    });
+                    if (!sharedRes.inserted) {
+                        console.log(`[Archivist] 共享同步跳过(「${shared.name}」已有同文 episode #${sharedRes.id})`);
+                        continue;
+                    }
+                    console.log(`[Archivist] 星座整合 [${shared.name}(${shared.category})]: 共享episode #${sharedRes.id} (${shared.shared_count}/${mergedIds.length}个共享碎片, from ${cat.path})`);
                     newEpisodes.push({
-                        memoryId: sharedInfo.lastInsertRowid,
+                        memoryId: sharedRes.id,
                         memoryContent: cluster.merged_memory,
                         fragmentIds: mergedIds,
                         correctedDate: cluster.corrected_date || null,
@@ -4440,20 +4489,24 @@ ${buildLandscapeIndex()}
                     markStmt.run('consolidated', fid);
                 }
 
-                episodesWritten++;
-                newEpisodes.push({
-                    memoryId,
-                    memoryContent: cluster.merged_memory,
-                    fragmentIds: mergedIds,
-                    correctedDate: cluster.corrected_date || null,
-                    confidence: cluster.confidence || 'medium',
-                    contradiction: cluster.contradiction || null,
-                    significance: sig,
-                    entityId: cat.id,
-                    entityName: cat.path,
-                });
+                if (primary.inserted) {
+                    episodesWritten++;
+                    newEpisodes.push({
+                        memoryId,
+                        memoryContent: cluster.merged_memory,
+                        fragmentIds: mergedIds,
+                        correctedDate: cluster.corrected_date || null,
+                        confidence: cluster.confidence || 'medium',
+                        contradiction: cluster.contradiction || null,
+                        significance: sig,
+                        entityId: cat.id,
+                        entityName: cat.path,
+                    });
 
-                console.log(`[Archivist] 星座整合 [${cat.path}]: ${mergedIds.length}碎片 → episode #${memoryId} (sig=${sig})`);
+                    console.log(`[Archivist] 星座整合 [${cat.path}]: ${mergedIds.length}碎片 → episode #${memoryId} (sig=${sig})`);
+                } else {
+                    console.log(`[Archivist] 星座整合复用 [${cat.path}]: ${mergedIds.length}碎片 → 已有 episode #${memoryId}`);
+                }
             }
 
             // 概述更新已移除——统一由 regenerateEntityOverviews 负责
