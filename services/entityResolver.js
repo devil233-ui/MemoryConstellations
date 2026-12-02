@@ -46,9 +46,13 @@ function getAliasData() {
     if (_aliasCache && (now - _cacheAge) < 300000) return _aliasCache;
 
     const db = getDb();
+    // 归档/被取代的星座不再参与解析：它们的别名已在合并时转交给承接的星座
+    // （2026-12-03「鱼鱼（暂定）」并入「鲸屿」的教训——只置 archived 不够，
+    //  这份候选表若还带着旧名字，分类器会继续往旧 id 上挂链）
     const rows = db.prepare(`
         SELECT id, name, category, aliases, facts, related_entities FROM entity_profiles
         WHERE name IS NOT NULL AND category != 'term'
+          AND IFNULL(status, '') NOT IN ('archived', 'superseded')
     `).all();
 
     const aliasMap = new Map();
