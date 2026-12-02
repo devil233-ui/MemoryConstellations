@@ -113,8 +113,13 @@ const MIN_GAP_SEMANTIC_REMATCH = 4 * 60 * 60 * 1000;   // 语义回补 4h（Chro
 const MIN_GAP_SEED_MERGE = 12 * 60 * 60 * 1000;        // 种子合并 12h
 const MIN_GAP_RELATED_ENTITIES = 24 * 60 * 60 * 1000;  // 实体关系发现 24h
 const MIN_GAP_EPISODE_AUDIT = 6 * 60 * 60 * 1000;        // Episode质检 6h
-const MIN_FREE_MEMORY_MB = 1200;                   // 深度循环最低可用内存（MB），不足跳过
-const MEMORY_CHECK_GRACE_MB = 300;                 // 每轮分类后额外保留内存
+const MIN_GAP_CONSOLIDATE = 6 * 60 * 60 * 1000;          // 碎片→叙事合并 6h
+// 内存闸：读 MemAvailable（含可回收页缓存），不是 os.freemem()。
+// 旧口径在这台 3.8GB 机器上恒在 100~250MB，1200MB 的门槛从未满足过——
+// 日志里 7503 次「内存不足，跳过深度整合周期」，深度循环长期等于不存在。
+// 默认值按本机定：进程可用 200MB 放行；换机器用环境变量覆盖。
+const MIN_FREE_MEMORY_MB = Number(process.env.MEMORY_MIN_FREE_MB || 200);
+const MEMORY_CHECK_GRACE_MB = Number(process.env.MEMORY_CHECK_GRACE_MB || 120);
 
 // ═══════════════════════════════════════════════════════
 // Agent State
@@ -176,12 +181,20 @@ let agentState = {
 // Memory protection — prevent OOM during ChromaDB-heavy ops
 // ═══════════════════════════════════════════════════════
 
-function _freeMemoryMB() {
+function _availableMemoryMB() {
+    try {
+        const line = require('fs').readFileSync('/proc/meminfo', 'utf8')
+            .split('\n').find(item => item.startsWith('MemAvailable:'));
+        if (line) {
+            const kb = parseInt(line.replace(/[^0-9]/g, ''), 10);
+            if (Number.isFinite(kb)) return kb / 1024;
+        }
+    } catch (_) {}
     return os.freemem() / (1024 * 1024);
 }
 
 function _checkMemoryGate(minMB, label) {
-    const free = _freeMemoryMB();
+    const free = _availableMemoryMB();
     if (free < minMB) {
         console.log(`[Archivist] ⚠️ 内存不足，跳过${label}: 可用 ${free.toFixed(0)}MB < 需要 ${minMB}MB`);
         return false;
@@ -636,6 +649,10 @@ async function agentTick() {
                     return { skipped: true, reason: `needsInsight=${health.needsInsight}` };
                 },
                 episodeAudit:    async () => runTaskIfDue('episodeAudit', auditNewEpisodes, MIN_GAP_EPISODE_AUDIT),
+                consolidate:     async () => {
+                    if (!_checkMemoryGate(MEMORY_CHECK_GRACE_MB, '叙事合并')) return { skipped: true, reason: 'low_memory' };
+                    return runTaskIfDue('consolidate', consolidateCategory, MIN_GAP_CONSOLIDATE);
+                },
                 userModel:      async () => runTaskIfDue('userModel', runUserModelCycle, MIN_GAP_USER_MODEL),
                 stop:            async () => 'stop',
             };
@@ -5710,6 +5727,7 @@ const GARDEN_TASKS = {
     entityRelations: { desc: '实体关系发现(LLM)', llm: true,  gapKey: 'MIN_GAP_RELATED_ENTITIES' },
     entityOverviews: { desc: '实体概述更新(LLM)', llm: true,  gapKey: 'MIN_GAP_ENTITY_OVERVIEWS' },
     episodeAudit:    { desc: 'Episode质检(LLM)', llm: true,  gapKey: 'MIN_GAP_EPISODE_AUDIT' },
+    consolidate:     { desc: '碎片→叙事合并(LLM)', llm: true,  gapKey: 'MIN_GAP_CONSOLIDATE' },
     insights:        { desc: '碎片洞察提取(LLM)', llm: true,  gapKey: 'MIN_GAP_INSIGHTS' },
     entityScan:      { desc: '新实体扫描(LLM)', llm: true,  gapKey: 'MIN_GAP_ENTITY_VERIFY' },
     userModel:      { desc: 'User Model认知维护', llm: true,  gapKey: 'MIN_GAP_USER_MODEL' },
@@ -5725,6 +5743,7 @@ GAP_VALUE_MAP.MIN_GAP_EMERGENT = MIN_GAP_EMERGENT;
 GAP_VALUE_MAP.MIN_GAP_RELATED_ENTITIES = MIN_GAP_RELATED_ENTITIES;
 GAP_VALUE_MAP.MIN_GAP_ENTITY_OVERVIEWS = MIN_GAP_ENTITY_OVERVIEWS;
 GAP_VALUE_MAP.MIN_GAP_EPISODE_AUDIT = MIN_GAP_EPISODE_AUDIT;
+GAP_VALUE_MAP.MIN_GAP_CONSOLIDATE = MIN_GAP_CONSOLIDATE;
 GAP_VALUE_MAP.MIN_GAP_INSIGHTS = MIN_GAP_INSIGHTS;
 GAP_VALUE_MAP.MIN_GAP_ENTITY_VERIFY = MIN_GAP_ENTITY_VERIFY;
 GAP_VALUE_MAP.MIN_GAP_USER_MODEL = MIN_GAP_USER_MODEL;
@@ -5746,6 +5765,16 @@ async function decideGardenAction(health, llmAvailable) {
     // Detailed snapshot
     const seedsAtRisk = db.prepare(`SELECT COUNT(*) as c FROM entity_profiles WHERE status = 'seed' AND fragment_count = 2`).get()?.c || 0;
     const seedsReady = db.prepare(`SELECT COUNT(*) as c FROM entity_profiles WHERE status = 'seed' AND fragment_count >= 3`).get()?.c || 0;
+
+    // 可合并的星座（碎片→叙事 episode）：碎片数过门槛、不在跳过名单、至少 3 条活跃碎片
+    const consolidatable = db.prepare(`
+        SELECT COUNT(*) as c FROM entity_profiles ep
+        WHERE ep.status = 'active' AND ep.fragment_count >= ?
+          AND ep.name NOT IN (${SKIP_PH})
+          AND (SELECT COUNT(*) FROM memory_fragments mf
+               JOIN fragment_entities fe ON fe.fragment_id = mf.id
+               WHERE fe.entity_id = ep.id AND mf.status = 'active') >= 3
+    `).get(CATEGORY_CONSOLIDATE_MIN_FRAGS, ...SKIP_NAMES)?.c || 0;
     const recentSeeds = db.prepare(`SELECT name, category, fragment_count FROM entity_profiles WHERE status = 'seed' AND fragment_count >= 2 ORDER BY fragment_count DESC LIMIT 10`).all();
 
     // v5.5: 过时overview详情
@@ -5766,7 +5795,7 @@ async function decideGardenAction(health, llmAvailable) {
 
     // Fast path: nothing to do
     const hasWork = health.unclassified >= 5 || seedsReady > 0 || seedsAtRisk > 5
-        || health.needsInsight >= 10 || health.staleEntityOverviews > 0;
+        || health.needsInsight >= 10 || health.staleEntityOverviews > 0 || consolidatable > 0;
     if (!hasWork && !taskStatus.userModel?.ready) {
         console.log('[Archivist] 🌿 花园无需打理');
         return ['stop'];
@@ -5782,6 +5811,7 @@ async function decideGardenAction(health, llmAvailable) {
 未分类碎片: ${health.unclassified} | 活跃星座: ${health.categoryCount}
 fc=2种子(差1条可毕业): ${seedsAtRisk}颗 | fc≥3种子(已可毕业): ${seedsReady}颗
 需洞察碎片: ${health.needsInsight} | 需更新概述: ${health.staleEntityOverviews}
+可合并星座(碎片≥${CATEGORY_CONSOLIDATE_MIN_FRAGS}条，可沉淀为叙事episode): ${consolidatable}个
 ${staleEntities.length > 0 ? '═══ 过时概述 ═══\n' + staleEntities.map(s => `  ${s.name}(${s.category}): ${s.fc}碎片, 上次更新${s.days_stale}天前`).join('\n') + '\n' : ''}
 可用LLM配额: ${llmAvailable}
 
@@ -5794,6 +5824,7 @@ ${Object.entries(taskStatus).filter(([n]) => n !== 'stop').map(([n, s]) => `  ${
 ═══ 规则 ═══
 - fc=2种子多→优先rematch/classify攒碎片→然后graduate
 - 积压多→优先classify
+- 有可合并星座且该任务就绪→安排consolidate，把碎片沉淀成叙事（memories 表一直是空的，靠它才有沉淀层）
 - 都没急事→选stop
 - 一次2-4个任务即可
 - 冷却中的任务选了也会被跳过
