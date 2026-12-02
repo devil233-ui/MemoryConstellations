@@ -2559,13 +2559,34 @@ async function refreshIntuitionStopwords() {
     const db = getDb();
     const { encryption } = require('../encryption');
 
+    // 两点口径修正（2026-12-02）：
+    // ① 群聊消息是「昵称：正文」，昵称在 2~3 字滑窗里天然高频，统计前先剥掉前缀；
+    // ② 双星（本人与 AI）的名字及别名无论多高频都不进表——那是身份，不是日常词。
     const messages = db.prepare(`
-        SELECT content FROM messages
-        WHERE sender = 'user' AND timestamp > datetime('now', '-30 days')
-          AND content IS NOT NULL AND content != ''
+        SELECT m.content, c.name AS chat_name FROM messages m
+        LEFT JOIN chats c ON c.id = m.chat_id
+        WHERE m.sender = 'user' AND m.timestamp > datetime('now', '-30 days')
+          AND m.content IS NOT NULL AND m.content != ''
         LIMIT 3000
     `).all();
     if (messages.length < 100) return { stopwords: 0 };
+
+    const identityWords = new Set();
+    for (const name of SKIP_NAMES) identityWords.add(String(name || '').normalize('NFKC').toLowerCase());
+    try {
+        const identityRows = db.prepare('SELECT aliases FROM entity_profiles WHERE name IN (?,?)')
+            .all(USER.name, AI.name);
+        for (const row of identityRows) {
+            let list = [];
+            try { list = JSON.parse(row.aliases || '[]'); } catch (_) { continue; }
+            if (Array.isArray(list)) {
+                for (const alias of list) {
+                    if (alias) identityWords.add(String(alias).normalize('NFKC').toLowerCase());
+                }
+            }
+        }
+    } catch (_) {}
+    identityWords.delete('');
 
     // 词频统计：2-4 字滑窗（CJK）+ 英文单词
     const freq = new Map();
@@ -2578,6 +2599,11 @@ async function refreshIntuitionStopwords() {
         }
         try { const j = JSON.parse(text); text = (j.components || []).filter(c => c.type === 'text').map(c => c.content || c.text || '').join(' '); } catch (_) {}
         if (!text || text.length < 4) continue;
+        // 群聊剥「昵称：」前缀（含 "昵称： 文本" 与全角冒号）
+        if (/群/.test(String(messages[mi].chat_name || ''))) {
+            text = text.replace(/^[^\n：:]{1,24}[：:]\s*/, '');
+        }
+        if (!text || text.length < 4) continue;
         parsed++;
         const seenInMsg = new Set();
         const cjk = text.match(/[一-鿿]{2,}/g) || [];
@@ -2585,12 +2611,16 @@ async function refreshIntuitionStopwords() {
             for (const len of [2, 3]) {
                 for (let i = 0; i + len <= chunk.length; i++) {
                     const w = chunk.slice(i, i + len);
+                    if (identityWords.has(w.normalize('NFKC').toLowerCase())) continue;
                     seenInMsg.add(w);
                 }
             }
         }
         const eng = text.toLowerCase().match(/[a-z]{3,12}/g) || [];
-        for (const w of eng) seenInMsg.add(w);
+        for (const w of eng) {
+            if (identityWords.has(w)) continue;
+            seenInMsg.add(w);
+        }
         for (const w of seenInMsg) {
             freq.set(w, (freq.get(w) || 0) + 1);
             msgSeen.set(w, (msgSeen.get(w) || 0) + 1);
