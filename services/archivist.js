@@ -390,9 +390,14 @@ function scheduleTick() {
     }, TICK_INTERVAL_MS);
 }
 
+// 用户活跃判定只认私聊：群聊里每个群友发言在库里都是 sender='user'，
+// 旧写法（不看 chat_id）会让群消息不断把空闲计时清零，深度循环永不可达。
 function getLastUserMessageTime() {
     const db = getDb();
-    const row = db.prepare("SELECT timestamp FROM messages WHERE sender = 'user' ORDER BY id DESC LIMIT 1").get();
+    const row = db.prepare(`SELECT m.timestamp FROM messages m
+        JOIN chats c ON c.id = m.chat_id
+        WHERE m.sender = 'user' AND c.name LIKE '%私聊%'
+        ORDER BY m.id DESC LIMIT 1`).get();
     return row ? new Date(row.timestamp).getTime() : 0;
 }
 
