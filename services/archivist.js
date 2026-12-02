@@ -4282,7 +4282,8 @@ async function consolidateCategory() {
 
     // v5.3: 从 entity_profiles 星座读取（替代旧的 memory_ontology 知识树）
     // 跳过 用户/AI（碎片太多，每次取30条无法覆盖）和聚合实体
-    const CONSOLIDATE_SKIP = [USER.name, AI.name, '音乐', '共读'];
+    // 本地口径：主人（devil）也参与合并（候选已排除已沉淀的碎片，不再因为“碎片太多”跳过）
+    const CONSOLIDATE_SKIP = [AI.name, '音乐', '共读'];
     const CONSOLIDATE_SKIP_PH = CONSOLIDATE_SKIP.map(() => '?').join(',');
 
     const candidates = db.prepare(`
