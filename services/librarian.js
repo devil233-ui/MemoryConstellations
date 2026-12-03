@@ -750,25 +750,9 @@ function formatHybridContext(fragments) {
   }
 
   // v5.5: 跨人物告警——同一轮注入涉及 >=2 个 person 实体时提醒模型不要混为一谈
-  // 2026-12-03: 实体聚合命中时，附一句该星座的 overview/judgment（截断），
-  // 让「这个人的整体印象」进入上下文，而不是只有一条条零散事件
-  const briefIds = [...new Set((fragments || []).filter(f => f._entity_id != null).map(f => f._entity_id))].slice(0, 2);
-  if (briefIds.length > 0) {
-    try {
-      const rows = db.prepare(`SELECT name, overview, judgment FROM entity_profiles WHERE id IN (${briefIds.map(() => '?').join(',')})`).all(...briefIds);
-      for (const r of rows) {
-        const ovRaw = String(r.overview || '').trim();
-        const jdRaw = String(r.judgment || '').trim();
-        const ov = ovRaw.length > 120 ? ovRaw.slice(0, 120) + '…' : ovRaw;
-        const jd = jdRaw.length > 80 ? jdRaw.slice(0, 80) + '…' : jdRaw;
-        if (!ov && !jd) continue;
-        output.push(`【${r.name} · 星座印象】${ov}${jd ? `（判断：${jd}）` : ''}`);
-      }
-    } catch (e) {
-      console.error('Hybrid: 星座印象取数失败:', e.message);
-    }
-  }
-
+  // 2026-12-03: 撤掉「星座印象」注入。实测：它读的 overview 列自 v5.9 已退役（文本不更新、只刷新时间戳），
+  // 注入出去的多是旧名与第一人称情绪判断；而 Aurabot 侧本就常驻人物画像，MC 的价值是可溯源的具体旧事。
+  // 需要整体印象时由面板看，不在每轮召回里叠第三份画像。
   if (personEntities.length >= 2) {
     output.push(`\n⚠️ 以上记忆涉及不同的人（${personEntities.join('、')}），不要混为一谈。`);
   }

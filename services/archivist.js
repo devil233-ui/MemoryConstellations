@@ -837,13 +837,15 @@ async function assessTreeHealth() {
 }
 
 function _countStaleEntityOverviews(db) {
+    // 与 regenerateEntityOverviews 同口径：只跳过主人，AI 自己的星座参与
+    const skip = SKIP_NAMES.filter(n => String(n).toLowerCase() !== String(AI.name).toLowerCase());
     const entities = db.prepare(`
-        SELECT ep.id, ep.name, ep.overview, ep.overview_updated_at,
+        SELECT ep.id, ep.name, ep.facts, ep.overview_updated_at,
                ep.last_eval_frag_count, ep.aliases, ep.tags
         FROM entity_profiles ep
         WHERE ep.status = 'active'
-          AND ep.name NOT IN (${SKIP_PH})
-    `).all(...SKIP_NAMES);
+          AND ep.name NOT IN (${skip.map(() => '?').join(', ')})
+    `).all(...skip);
 
     const thirtyDaysAgo = db.prepare("SELECT datetime('now', '-30 days') as d").get().d;
 
@@ -855,8 +857,8 @@ function _countStaleEntityOverviews(db) {
 
         if (currentCount === 0) continue;
 
-        // 1. 从未有过概述
-        if (!ent.overview) { count++; continue; }
+        // 1. 从未有过档案描述（v5.9 起 overview 列退役，真实描述在 facts）
+        if (!ent.facts) { count++; continue; }
 
         // 2. 碎片数变化 ≥20% 或 ≥3
         const prevCount = ent.last_eval_frag_count || 0;
@@ -1492,7 +1494,7 @@ async function classifyFragments(opts = {}) {
 
     // Load current constellations (entity_profiles grouped by category)
     const allEntities = db.prepare(`
-        SELECT id, name, category, overview, aliases, fragment_count, status
+        SELECT id, name, category, facts, overview, aliases, fragment_count, status
         FROM entity_profiles
         ORDER BY CASE category
             WHEN 'person' THEN 0 WHEN 'pet' THEN 1
@@ -1761,12 +1763,14 @@ async function classifyFragmentBatch(fragments, constellations, seeds) {
     const galaxies = { person: '社交', pet: '社交', place: '地点', event: '事件', project: 'User的星系', work: 'User的星系', term: 'User的星系', organization: '社交' };
     const grouped = {};
     for (const c of constellations) {
-        // v5.0 防线1: 无 overview 的种子不参与 LLM 分类匹配
+        // v5.0 防线1: 没有任何描述（档案/facts）的种子不参与 LLM 分类匹配
         // 它们只能在 nurseryLine 中通过精确名字匹配积累碎片
-        if (!c.overview) continue;
+        // 2026-12-03: 改用 facts——overview 列自 v5.9 退役后不再更新，读它会把新星座永久挡在门外
+        const brief = String(c.facts || '').trim();
+        if (!brief) continue;
         const galaxy = galaxies[c.category] || '其他';
         if (!grouped[galaxy]) grouped[galaxy] = [];
-        const overview = c.overview.slice(0, 60).replace(/\n/g, ' ');
+        const overview = brief.slice(0, 60).replace(/\n/g, ' ');
         grouped[galaxy].push(`${c.name}[id=${c.id}](${overview})`);
     }
 
@@ -2031,7 +2035,7 @@ async function semanticRematchForSeeds() {
 
     // 小实体优先：碎片少的星座最需要喂
     const targets = db.prepare(`
-        SELECT ep.id, ep.name, ep.category, ep.overview, ep.fragment_count
+        SELECT ep.id, ep.name, ep.category, ep.facts, ep.fragment_count
         FROM entity_profiles ep
         WHERE ep.status IN ('seed', 'active')
           AND ep.name NOT IN (${SKIP_PH})
@@ -2052,7 +2056,7 @@ async function semanticRematchForSeeds() {
         if (!_canCallLLM(1)) break;
 
         // 用实体名+概述做语义查询，捞描述性提及
-        const queryText = ent.overview ? `${ent.name}：${ent.overview.slice(0, 120)}` : ent.name;
+        const queryText = ent.facts ? `${ent.name}：${ent.facts.slice(0, 120)}` : ent.name;
         let hits;
         try {
             hits = await searchMemoriesByVector(queryText, 10);
@@ -2073,7 +2077,7 @@ async function semanticRematchForSeeds() {
 
         const fragLines = candidates.map(c =>
             `[frag_${c.id}] ${(c.content || '').slice(0, 180).replace(/\n/g, ' ')}`).join('\n');
-        const prompt = `实体: ${ent.name} (${ent.category})${ent.overview ? '\n概述: ' + ent.overview.slice(0, 150) : ''}
+        const prompt = `实体: ${ent.name} (${ent.category})${ent.facts ? '\n概述: ' + ent.facts.slice(0, 150) : ''}
 
 以下碎片是语义检索找到的候选（文本里不一定出现"${ent.name}"，可能是间接提及，如"去某地那次"指代某地旅行）。
 判断每条是否确实在讲这个实体。间接指代算 match。只是主题相似但讲的不是它，不算。不确定就 false。
@@ -4557,6 +4561,12 @@ async function regenerateEntityOverviews() {
     if (modernProtocolEnabled()) return { updated: 0, skipped: true, reason: 'modern_memory_protocol' };
     const db = getDb();
 
+    // 2026-12-03: 双星里「主人」仍跳过（人设与 user_model 另有维护），
+    // 但 AI 自己的星座不再整体排除——它曾因此永久停在改名前的旧档案上。
+    // 只重算 facts / current_status，judgment 不自动重写。
+    const OVERVIEW_SKIP = SKIP_NAMES.filter(n => String(n).toLowerCase() !== String(AI.name).toLowerCase());
+    const OVERVIEW_SKIP_PH = OVERVIEW_SKIP.map(() => '?').join(', ');
+
     // Fetch all entities with fragments
     const entities = db.prepare(`
         SELECT ep.id, ep.name, ep.category, ep.status, ep.subcategory,
@@ -4565,10 +4575,10 @@ async function regenerateEntityOverviews() {
                ep.last_eval_frag_count, ep.fragment_count, ep.aliases, ep.tags,
                ep.judgment, ep.current_status, ep.gender
         FROM entity_profiles ep
-        WHERE ep.name NOT IN (${SKIP_PH})
+        WHERE ep.name NOT IN (${OVERVIEW_SKIP_PH})
           AND ep.fragment_count > 0
         ORDER BY ep.fragment_count DESC
-    `).all(...SKIP_NAMES);
+    `).all(...OVERVIEW_SKIP);
 
     if (entities.length === 0) return { regenerated: 0 };
 
@@ -4988,7 +4998,8 @@ JSON格式：
                         updateCols.push('current_status = ?'); updateVals.push(statusText);
                     }
                 }
-                if (judgmentText) { updateCols.push('judgment = ?'); updateVals.push(judgmentText); }
+                // 2026-12-03: AI 自己的 judgment 不自动重写——那段是第一人称情绪，自动刷会把一时情绪固化成定论
+                if (judgmentText && ent.name !== AI.name) { updateCols.push('judgment = ?'); updateVals.push(judgmentText); }
                 if (talkingPoints.length > 0) { updateCols.push('talking_points = ?'); updateVals.push(JSON.stringify(talkingPoints)); }
 
                 updateCols.push('last_eval_frag_count = ?'); updateVals.push(ent.currentCount);
