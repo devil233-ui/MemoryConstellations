@@ -721,11 +721,14 @@ async function agentTick() {
                 } catch (_) { return null; }
             }, MIN_GAP_SKILLS);
 
-            // Tool-based relationship discovery (separate from entityRelations)
-            await runTaskIfDue('relationships', () => {
-                const tool = getTool('discover_relationships');
-                return tool ? tool.handler({ includeReEval: true }) : { discovered: 0 };
-            }, MIN_GAP_RELATIONSHIPS);
+            // 2026-12-03: 关系发现的定时调用已停用（工具本身仍注册，可手动跑）。
+            // 副本实测：一轮 13 候选 / 14 次模型调用 / 23 秒，产出 11 条里 9 条是「群友·distant」，
+            // 还从正文 CJK 滑窗里造出「分鱼鱼」「分银狼本狼」这类脏实体——滑窗建人名是打地鼠，
+            // 不补清洗规则了。人物关系当前不进召回链路，停掉不影响线上体验。
+            // await runTaskIfDue('relationships', () => {
+            //     const tool = getTool('discover_relationships');
+            //     return tool ? tool.handler({ includeReEval: true }) : { discovered: 0 };
+            // }, MIN_GAP_RELATIONSHIPS);
 
             // ChromaDB stale cleanup
             try {
