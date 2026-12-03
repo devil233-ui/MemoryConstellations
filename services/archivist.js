@@ -857,6 +857,12 @@ function _countStaleEntityOverviews(db) {
 
         if (currentCount === 0) continue;
 
+        // 与 regenerateEntityOverviews 同节流：AI 自身星座 7 天内不重复计入
+        if (ent.name === AI.name) {
+            const fresh7d = ent.overview_updated_at
+                && ent.overview_updated_at >= db.prepare("SELECT datetime('now', '-7 days') as d").get().d;
+            if (fresh7d) continue;
+        }
         // 1. 从未有过档案描述（v5.9 起 overview 列退役，真实描述在 facts）
         if (!ent.facts) { count++; continue; }
 
@@ -4590,6 +4596,13 @@ async function regenerateEntityOverviews() {
         ).get(ent.id)?.c || ent.fragment_count || 0;
 
         if (currentCount === 0) continue; // no fragments → skip
+
+        // 2026-12-03: AI 自身星座按 7 天节流——它每天都有新碎片，否则天天触发重算、白烧一次模型调用
+        if (ent.name === AI.name) {
+            const fresh7d = ent.overview_updated_at
+                && ent.overview_updated_at >= db.prepare("SELECT datetime('now', '-7 days') as d").get().d;
+            if (fresh7d) continue;
+        }
 
         // Never had an overview (facts or legacy overview)
         if (!ent.facts) {
