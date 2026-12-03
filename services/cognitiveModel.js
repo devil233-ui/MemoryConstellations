@@ -81,7 +81,11 @@ function extractMessageText(rawContent) {
 // Constants
 // ═══════════════════════════════════════════════════════
 
-const LLM_CONFIG_ID = 52; // gemini-flash-lite 官key（隐私敏感：读用户原始消息）
+// 2026-12-03: 原来写死 52（当年那条 gemini-flash-lite 官 key 配置），而库里只有 1/2/36/38，
+// 于是 Phase 0c~8 的八处 LLM 调用全部抛「未找到有效的API配置」，认知层只剩零 LLM 的阶段在跑。
+// 改成 null = 走 api_configs 的 is_default（当前是 memory-pipeline，本机网关 127.0.0.1:7863），
+// 数据同样不出机器；要换专用连接就改这里的常量或后续接到环境变量。
+const LLM_CONFIG_ID = null;
 
 const HYPOTHESIS_UPGRADE_EVIDENCE = 3;   // 3次确认 → 升级为 trait
 const HYPOTHESIS_ABANDON_DAYS = 14;      // 14天无证据 → 放弃
