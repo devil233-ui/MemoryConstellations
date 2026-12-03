@@ -733,11 +733,9 @@ async function agentTick() {
                 await cleanupStaleChromaEntries();
             } catch (_) {}
 
-            // Cognitive fusion
-            try {
-                const { fuseCorrections } = require('./cognitiveEvolution');
-                await fuseCorrections();
-            } catch (_) {}
+            // 2026-12-03: 原「认知融合」（require('./cognitiveEvolution') → fuseCorrections）
+            // 已移除——该模块在仓库里从来不存在，这块每轮深度周期抛一次 MODULE_NOT_FOUND 被空 catch 吞掉。
+            // 认知层（user_model）的纠错融合若要做，应另建模块，不再挂在这里。
 
             // Mark deep cycle as done for this idle period
             agentState.deepCycleSinceLastUserMsg = true;
@@ -5450,12 +5448,8 @@ async function discoverEntityRelationships(options = {}) {
             const firstDate = fragments[0]?.source_date || '';
             const lastDate = fragments[fragments.length - 1]?.source_date || '';
 
-            // Cognitive context from evolution layer
-            const { buildCognitiveContext } = require('./cognitiveEvolution');
-            const cogCtx = buildCognitiveContext(cand.entityProfileId || 0, cand.name, null);
-            if (cogCtx.correctionCount > 0 || cogCtx.ruleCount > 0) {
-                console.log(`[Archivist] 认知上下文: ${cogCtx.correctionCount} 条纠错 + ${cogCtx.ruleCount} 条规则`);
-            }
+            // 2026-12-03: 原「认知上下文」（require('./cognitiveEvolution') → buildCognitiveContext）
+            // 与 prompt 里的两个占位一起移除——模块不存在，这条注入从来没生效过。
 
             // Progressive re-eval context
             let priorContext = '';
@@ -5475,8 +5469,6 @@ async function discoverEntityRelationships(options = {}) {
 3. **语言线索** — "分手""前任""在一起""结束与X的关系""BE"→前任恋人或已结束的亲密关系。"官宣"→公开的恋爱关系。
 4. **排除法** — 如果互动完全围绕日常生活起居（做饭、带饭、同住）→ 家人（而非恋人）。如果互动完全围绕创作评价、艺术讨论 → 很可能是创作者同行或前辈（而非家人）。
 
-${cogCtx.rulesSection}
-${cogCtx.correctionsSection}
 ## 碎片原文（共 ${fragments.length} 条，时间跨度 ${firstDate} ~ ${lastDate}）
 
 ${fragmentTexts}
@@ -5576,25 +5568,8 @@ ${fragmentTexts}
                 continue;
             }
 
-            // Correction detection
-            if (existingRel && existingRel.relationship_to_user && existingRel.relationship_to_user !== '' &&
-                existingRel.relationship_to_user !== relText && relConf === 'high') {
-
-                const { logCorrection, analyzeMispattern } = require('./cognitiveEvolution');
-                const oldLabel = existingRel.relationship_to_user;
-                const mispattern = await analyzeMispattern(cand.name, oldLabel, relText, fragments);
-                const evidence = fragments.slice(0, 3)
-                    .map(f => (f.content || '').substring(0, 120))
-                    .join(' | ');
-
-                await logCorrection(
-                    cand.entityProfileId, cand.name,
-                    oldLabel, relText,
-                    mispattern, evidence,
-                    fragments.length
-                );
-                console.log(`[Archivist] 纠错: ${cand.name} — "${oldLabel}" → "${relText}" (mispattern: ${mispattern})`);
-            }
+            // 2026-12-03: 原「纠错检测」（require('./cognitiveEvolution') → logCorrection/analyzeMispattern）
+            // 已移除——模块不存在，这条分支从来没有记录成功过。关系标签变更现在只走下面的常规更新。
 
             if (cand.isNew) {
                 const info = db.prepare(`

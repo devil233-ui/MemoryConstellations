@@ -386,9 +386,8 @@ async function evaluateSkills() {
                 `).run(JSON.stringify(result), skill.id);
                 console.log(`[SkillManager] skill #${skill.id} 变性为 lesson: ${result.reason?.substring(0, 60)}...`);
 
-                // Falsified lesson feeds into cognitive correction
-                _feedLessonToCorrection(skill, result).catch(e =>
-                    console.error('[SkillManager] lesson 转 correction 失败:', e.message));
+                // 2026-12-03: 原本这里把证伪的 lesson 转成 cognitive correction，
+                // 依赖的 cognitiveEvolution 模块不存在，已连同函数一起删除。
 
                 falsified++;
             } else {
@@ -451,34 +450,8 @@ ${obsText}
     }
 }
 
-/**
- * Feed a falsified lesson into the cognitive correction system
- */
-async function _feedLessonToCorrection(skill, evalResult) {
-    try {
-        const { logCorrection } = require('./cognitiveEvolution');
-        const entityIds = JSON.parse(skill.entity_ids || '[]');
-
-        if (entityIds.length === 0) return;
-
-        const db = getDb();
-        const entity = db.prepare('SELECT id, name FROM entity_profiles WHERE id = ?').get(entityIds[0]);
-        if (!entity) return;
-
-        await logCorrection(
-            entity.id,
-            entity.name,
-            `SKILL_HYPOTHESIS: ${skill.source_pattern?.substring(0, 40)}`,
-            `FALSIFIED: ${evalResult.reason?.substring(0, 60)}`,
-            evalResult.evidence_summary || 'skill 观察数据不支持原始假设',
-            evalResult.evidence_summary || '',
-            0
-        );
-        console.log(`[SkillManager] lesson #${skill.id} → cognitive correction (entity: ${entity.name})`);
-    } catch (e) {
-        console.error('[SkillManager] lesson 转 correction 失败:', e.message);
-    }
-}
+// 2026-12-03: 原 _feedLessonToCorrection() 已删除——它依赖的 services/cognitiveEvolution.js
+// 在仓库里从来不存在，每次证伪一条 lesson 都抛 MODULE_NOT_FOUND 再被 catch 吞掉。
 
 // ═══════════════════════════════════════════════════════
 // Skill Scanning — 主动扫描是否有值得创建 skill 的模式
