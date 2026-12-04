@@ -79,8 +79,10 @@ async function autoSpotCheck(candidates = []) {
         let verdict;
         let verdictText;
         if (ids.length === 0) {
-            verdict = 'evidence_missing';
-            verdictText = '条目没有留下任何来源碎片 id，无法回溯';
+            // 2026-12-05: 关掉 bigram 自动锚定后，「没有证据 id」是常态而不是缺陷；
+            // 再按缺陷扣分会把这些条目每轮往下压，所以单列一档、不扣分。
+            verdict = 'no_evidence';
+            verdictText = '条目没有来源碎片 id（自动锚定已停用，等模型显式引用后再补）';
         } else if (alive === 0) {
             verdict = 'evidence_lost';
             verdictText = `${ids.length} 条来源碎片全部不在了（删除或软删）`;
