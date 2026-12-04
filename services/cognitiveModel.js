@@ -87,6 +87,13 @@ function extractMessageText(rawContent) {
 // 数据同样不出机器；要换专用连接就改这里的常量或后续接到环境变量。
 const LLM_CONFIG_ID = null;
 
+// 2026-12-05: 关掉「关键词 / bigram 自动挂证据」。
+// 词面重合分不清语义支持、巧合与反义：实测 #2「他不希望你像人」挂着 49 条证据，
+// 抽样 5 条全是无关的游戏推送；证据数再被 evidence_count 拿去抬 confidence（#3/#10 到 0.99）。
+// 关掉后证据只认模型显式引用的碎片 id（harvestFacts 那条路），宁可 2~3 条真证据。
+// 想临时恢复对比，把这个改成 true 即可；存量脏证据用 scripts/cleanupUserModelEvidence.js 清。
+const EVIDENCE_AUTO_MATCH = false;
+
 const HYPOTHESIS_UPGRADE_EVIDENCE = 3;   // 3次确认 → 升级为 trait
 const HYPOTHESIS_ABANDON_DAYS = 14;      // 14天无证据 → 放弃
 const STATE_HALF_LIFE_DAYS = 7;          // current_state 半衰期
@@ -406,6 +413,9 @@ function addEvidence(id, fragmentId, confirms = true, opts = {}) {
 // ═══════════════════════════════════════════════════════
 
 function matchEvidenceFromFragments() {
+    if (!EVIDENCE_AUTO_MATCH) {
+        return { skipped: true, reason: 'keyword evidence matching disabled (EVIDENCE_AUTO_MATCH=false)' };
+    }
     const db = getDb();
 
     // Get fragments written since last evidence match run
@@ -1148,7 +1158,7 @@ ${entities.map(e => `- ${e.name}: ${e.relationship_to_user || '?'} (性质: ${e.
                         source_quality: d.source_quality || 'inferred',
                         tags,
                     });
-                    if (id) {
+                    if (id && EVIDENCE_AUTO_MATCH) {
                         try { anchorEntriesToFragments([id], { timeWindow: '-7 days', fragLimit: 300, minOverlap: 4 }); } catch (_) {}
                     }
                     created++;
@@ -1298,6 +1308,7 @@ function anchorEntriesToFragments(entryIds, opts = {}) {
 // created by seedFromExisting or early detectNewTraits runs before the anchor bug
 // was fixed. Searches ALL active fragments (not just 7 days), run once per deep cycle.
 function seedAnchorOrphanEntries() {
+    if (!EVIDENCE_AUTO_MATCH) return { anchored: 0, skipped: true };
     const db = getDb();
 
     const orphans = db.prepare(`
@@ -2128,6 +2139,8 @@ function backfillModelEvidence() {
     }
 
     // ── 孤儿锚定：source_fragment_ids 为空的条目，用 bigram 匹配补证据 ──
+    // 2026-12-05: EVIDENCE_AUTO_MATCH=false 时整段跳过，孤儿条目就保持零证据
+    if (!EVIDENCE_AUTO_MATCH) return { backfilled: fixCount, skippedAnchor: true };
     const orphans = db.prepare(`
         SELECT id FROM user_model
         WHERE status = 'active'
