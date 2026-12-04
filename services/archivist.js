@@ -637,14 +637,20 @@ async function agentTick() {
                 seedMerge:       async () => runTaskIfDue('seedMerge', mergeDuplicateSeeds, MIN_GAP_SEED_MERGE),
                 graduate:        async () => graduateSeedsAndPrune(),
                 emergence:       async () => runTaskIfDue('emergentDetection', detectEmergentPlacesAndEvents, MIN_GAP_EMERGENT),
-                entityRelations: async () => runTaskIfDue('relatedEntities', discoverRelatedEntities, MIN_GAP_RELATED_ENTITIES),
+                // 2026-12-04: 与 relationships 同一套「内容实体扫描」管线，是另一个入口——
+                // 只停 relationships 时它仍在跑，持续把 CJK 滑窗赃名（分X / 暂定）建成实体。
+                // 手动工具 discover_relationships 仍注册可用。
+                // entityRelations: async () => runTaskIfDue('relatedEntities', discoverRelatedEntities, MIN_GAP_RELATED_ENTITIES),
 
                 entityOverviews: async () => {
                     if (health.staleEntityOverviews > 0)
                         return runTaskIfDue('entity_overviews', regenerateEntityOverviews, MIN_GAP_ENTITY_OVERVIEWS);
                     return { skipped: true, reason: 'no stale overviews' };
                 },
-                entityScan:      async () => runTaskIfDue('entityScan', scanContentForNewEntities, MIN_GAP_ENTITY_VERIFY),
+                // 2026-12-04: 停调度。它就是「内容实体扫描」——CJK 2~6 字滑窗扫正文，把「分鱼鱼」「暂定」
+                // 这类赃名建成实体（12-03 一天就造了 11 个，其中一个「暂定」挂了 522 条碎片）。
+                // 函数保留，需要时手动调。
+                // entityScan:      async () => runTaskIfDue('entityScan', scanContentForNewEntities, MIN_GAP_ENTITY_VERIFY),
                 insights:        async () => {
                     if (health.needsInsight >= 10)
                         return runTaskIfDue('insights', () => extractFragmentInsights(INSIGHT_BATCH_MAX), MIN_GAP_INSIGHTS);
@@ -5780,12 +5786,14 @@ const GARDEN_TASKS = {
     seedMerge:       { desc: '种子合并(LLM别名检测)', llm: true,  gapKey: 'MIN_GAP_SEED_MERGE' },
     graduate:        { desc: '种子毕业(LLM验证)', llm: true,  gapKey: null },
     emergence:       { desc: '涌现检测(聚类+LLM)', llm: true,  gapKey: 'MIN_GAP_EMERGENT' },
-    entityRelations: { desc: '实体关系发现(LLM)', llm: true,  gapKey: 'MIN_GAP_RELATED_ENTITIES' },
+    // 2026-12-04: 停调度（与 relationships 同一管线），免得计划器再提议；手动工具保留
+    // entityRelations: { desc: '实体关系发现(LLM)', llm: true,  gapKey: 'MIN_GAP_RELATED_ENTITIES' },
     entityOverviews: { desc: '实体概述更新(LLM)', llm: true,  gapKey: 'MIN_GAP_ENTITY_OVERVIEWS' },
     episodeAudit:    { desc: 'Episode质检(LLM)', llm: true,  gapKey: 'MIN_GAP_EPISODE_AUDIT' },
     consolidate:     { desc: '碎片→叙事合并(LLM)', llm: true,  gapKey: 'MIN_GAP_CONSOLIDATE' },
     insights:        { desc: '碎片洞察提取(LLM)', llm: true,  gapKey: 'MIN_GAP_INSIGHTS' },
-    entityScan:      { desc: '新实体扫描(LLM)', llm: true,  gapKey: 'MIN_GAP_ENTITY_VERIFY' },
+    // 2026-12-04: 停调度（内容实体扫描造赃名），与 entityRelations 同理
+    // entityScan:      { desc: '新实体扫描(LLM)', llm: true,  gapKey: 'MIN_GAP_ENTITY_VERIFY' },
     userModel:      { desc: 'User Model认知维护', llm: true,  gapKey: 'MIN_GAP_USER_MODEL' },
     stop:            { desc: '本轮无事可做，停止', llm: false, gapKey: null },
 };

@@ -758,7 +758,7 @@ function crossRefStateWithEntities() {
             if (!e.facts || e.facts.trim().length === 0) {
                 // Entity exists but has no overview — log for manual/scheduled review
                 changes.entityFlags++;
-                console.log(`[UserModel] 🔍 crossref: entity "${e.name}" 无 overview — 需要建档案（当前无法自动创建，请手动审核）`);
+                console.log(`[UserModel] 🔍 crossref: entity "${e.name}" 无档案描述（facts 为空）— 需要建档案（当前无法自动创建，请手动审核）`);
             }
         }
     }
@@ -2758,7 +2758,7 @@ async function runUserModelCycle() {
         console.error('[UserModel] autoSpotCheck error:', e.message);
     }
 
-    console.log(`[UserModel] 周期完成: observation=${!observationResult.skipped} decay=${decayResult.decayed + decayResult.resolved + decayResult.abandoned} validate=${validateResult.validated} detected=${detectResult.detected} reviewed=${reviewedResult.reviewed} proactive=${proactiveReviewResult.refined + proactiveReviewResult.weakened + proactiveReviewResult.noted} crossref=${crossRefResult.entityFlags + crossRefResult.traitFlags + crossRefResult.stateConflicts} dedup=${dedupResult.merged} insight=${insightResult.synthesized} spotcheck=${spotCheckResult.checked}`);
+    console.log(`[UserModel] 周期完成: observation=${!observationResult.skipped} decay=${decayResult.decayed + decayResult.resolved + decayResult.abandoned} validate=${validateResult.validated} detected=${detectResult.detected} reviewed=${reviewedResult.reviewed} proactive=${(proactiveReviewResult.refined || 0) + (proactiveReviewResult.weakened || 0) + (proactiveReviewResult.noted || 0)} crossref=${crossRefResult.entityFlags + crossRefResult.traitFlags + crossRefResult.stateConflicts} dedup=${dedupResult.merged} insight=${insightResult.synthesized} spotcheck=${spotCheckResult.checked}`);
 
     return { observation: observationResult, decay: decayResult, resolved, validate: validateResult, detect: detectResult, reviewed: reviewedResult, crossref: crossRefResult, dedup: dedupResult, insight: insightResult, spotCheck: spotCheckResult };
 }
