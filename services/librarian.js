@@ -24,8 +24,8 @@ const EXCLUDE_SOURCE_PARAMS = EXCLUDED_SOURCES;
 
 // 召回分数底线：低于此值的碎片不返回（被衰减+低权重自然淘汰）
 // YantrikDB 思路：召回端多道关卡，信号弱时宁可空返回也不塞噪音
-const MIN_COMBINED_SCORE = 0.005;   // 综合分底线（0.002→0.005，过滤弱关联）
-const VEC_SIMILARITY_FLOOR = 0.22;  // 向量结果相似度地板，低于此值不进RRF
+const MIN_COMBINED_SCORE = 0.010;   // 综合分底线（0.005→0.010，过滤弱关联）
+const VEC_SIMILARITY_FLOOR = 0.35;  // 向量结果相似度地板，低于此值不进RRF
 const EPISODE_BOOST = 1.5;          // EbbingFlow思路：整合过的episode权重高于原始碎片
 const FTS5_ONLY_PENALTY = 0.7;      // FTS5单字匹配无向量交叉验证 → 降权（CJK单字索引太松）
 
