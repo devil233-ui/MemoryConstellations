@@ -559,8 +559,7 @@ async function searchHybrid(userMessage, limit = 6) {
 
   // 随机浮现（Ombre Brain 启发）：检索结果太少时，偶尔「突然想起」无关的旧事
   // 让从未被召回过的记忆也有机会浮出水面，模拟真人没来由的联想
-  const RANDOM_FLOAT_CHANCE = 0; // 关闭随机浮现（原 0.4）：避免低相关/无命中轮次塞入无关旧记忆
-  if (RANDOM_FLOAT_CHANCE > 0 && finalResults.length < 3 && Math.random() < RANDOM_FLOAT_CHANCE) {
+  if (finalResults.length < 3 && Math.random() < 0.4) {
     try {
       const db = getDb();
       const floatCount = Math.min(3 - finalResults.length, 3);
