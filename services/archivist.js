@@ -10,6 +10,7 @@
 // =================================================================
 
 const os = require('os');
+const crypto = require('crypto');
 const EventEmitter = require('events');
 const { getDb } = require('../database');
 const { callLLM } = require('./llm');
@@ -4165,6 +4166,63 @@ async function clusterObservations() {
 
 const CATEGORY_CONSOLIDATE_MAX_FRAGS = 30;   // max fragments to fetch per category
 
+function episodeContentHash(content) {
+    return crypto.createHash('sha256').update(String(content || '').trim()).digest('hex');
+}
+
+// Fetch a balanced window (newest half + oldest half) and sort chronologically so
+// neither recent entries nor historical backlog starve when active fragments exceed maxFrags.
+function selectConsolidationFragments(db, entityId, maxFrags = CATEGORY_CONSOLIDATE_MAX_FRAGS) {
+    const cap = Math.max(2, Number(maxFrags) || CATEGORY_CONSOLIDATE_MAX_FRAGS);
+    const newestLimit = Math.ceil(cap / 2);
+    const oldestLimit = Math.max(1, cap - newestLimit);
+    const baseSql = `
+        SELECT mf.id, mf.content, mf.emotional_weight, mf.source, mf.source_date,
+               mf.source_msg_ids, mf.entity, mf.created_at
+        FROM memory_fragments mf
+        JOIN fragment_entities fe ON fe.fragment_id = mf.id
+        WHERE fe.entity_id = ? AND mf.status = 'active'`;
+    const newest = db.prepare(`${baseSql} ORDER BY mf.created_at DESC, mf.id DESC LIMIT ?`).all(entityId, newestLimit);
+    const oldest = db.prepare(`${baseSql} ORDER BY mf.created_at ASC, mf.id ASC LIMIT ?`).all(entityId, oldestLimit);
+    const byId = new Map();
+    for (const row of oldest) byId.set(row.id, row);
+    for (const row of newest) byId.set(row.id, row);
+    return [...byId.values()].sort((a, b) =>
+        String(a.created_at || '').localeCompare(String(b.created_at || '')) || Number(a.id) - Number(b.id)
+    );
+}
+
+function upsertLegacyEpisode(db, entityId, { title, content, weight, validFrom, sourceMsgIdsJson, consolidationType = 'standard' }) {
+    const normalized = String(content || '').trim();
+    const contentHash = episodeContentHash(normalized);
+    const hasContentHash = !!db.prepare("SELECT 1 FROM pragma_table_info('memories') WHERE name='content_hash'").get();
+    const existing = hasContentHash
+        ? db.prepare(`SELECT id, content_hash FROM memories
+            WHERE entity_id IS ? AND layer = 'episode' AND IFNULL(status, '') <> 'archived'
+              AND (content_hash = ? OR content = ?)
+            ORDER BY id ASC LIMIT 1`).get(entityId, contentHash, normalized)
+        : db.prepare(`SELECT id FROM memories
+            WHERE entity_id IS ? AND layer = 'episode' AND IFNULL(status, '') <> 'archived'
+              AND content = ?
+            ORDER BY id ASC LIMIT 1`).get(entityId, normalized);
+    if (existing) {
+        if (hasContentHash && !existing.content_hash) {
+            db.prepare('UPDATE memories SET content_hash = ? WHERE id = ?').run(contentHash, existing.id);
+        }
+        return { memoryId: Number(existing.id), contentHash, reused: true };
+    }
+    const info = hasContentHash
+        ? db.prepare(`
+            INSERT INTO memories (title, content, content_hash, weight, valid_from, status, source_msg_ids, entity_id, layer, consolidation_type, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, 'permanent', ?, ?, 'episode', ?, datetime('now'), datetime('now'))
+        `).run(title, normalized, contentHash, weight, validFrom, sourceMsgIdsJson, entityId, consolidationType)
+        : db.prepare(`
+            INSERT INTO memories (title, content, weight, valid_from, status, source_msg_ids, entity_id, layer, consolidation_type, created_at, updated_at)
+            VALUES (?, ?, ?, ?, 'permanent', ?, ?, 'episode', ?, datetime('now'), datetime('now'))
+        `).run(title, normalized, weight, validFrom, sourceMsgIdsJson, entityId, consolidationType);
+    return { memoryId: Number(info.lastInsertRowid), contentHash, reused: false };
+}
+
 async function consolidateCategory() {
     if (modernProtocolEnabled()) return { consolidated: 0, skipped: true, reason: 'modern_memory_protocol' };
     const db = getDb();
@@ -4199,16 +4257,8 @@ async function consolidateCategory() {
 
         categoriesProcessed++;
 
-        // Fetch active fragments linked to this constellation
-        const fragments = db.prepare(`
-            SELECT mf.id, mf.content, mf.emotional_weight, mf.source, mf.source_date,
-                   mf.source_msg_ids, mf.entity, mf.created_at
-            FROM memory_fragments mf
-            JOIN fragment_entities fe ON fe.fragment_id = mf.id
-            WHERE fe.entity_id = ? AND mf.status = 'active'
-            ORDER BY mf.created_at DESC
-            LIMIT ?
-        `).all(cat.id, CATEGORY_CONSOLIDATE_MAX_FRAGS);
+        // Fetch balanced active fragments linked to this constellation (oldest + newest)
+        const fragments = selectConsolidationFragments(db, cat.id, CATEGORY_CONSOLIDATE_MAX_FRAGS);
 
         if (fragments.length < 3) continue;
 
@@ -4314,35 +4364,48 @@ ${buildLandscapeIndex()}
 
                 const finalDate = cluster.corrected_date || fragments[indices[0]]?.source_date || '';
 
-                // Write to memories table
-                const title = cluster.merged_memory.slice(0, 50);
-                const insert = db.prepare(`
-                    INSERT INTO memories (title, content, weight, valid_from, status, source_msg_ids, entity_id, layer, consolidation_type, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, 'permanent', ?, ?, 'episode', 'standard', datetime('now'), datetime('now'))
-                `);
-                const info = insert.run(
+                // Write or reuse episode (content_hash + same-entity content dedup)
+                const mergedText = String(cluster.merged_memory || '').trim();
+                if (!mergedText) continue;
+                const title = mergedText.slice(0, 50);
+                const msgIdsJson = JSON.stringify([...allMsgIds]);
+                const primary = upsertLegacyEpisode(db, cat.id, {
                     title,
-                    cluster.merged_memory,
-                    mergedWeight,
-                    finalDate,
-                    JSON.stringify([...allMsgIds]),
-                    cat.id
-                );
-                const memoryId = info.lastInsertRowid;
+                    content: mergedText,
+                    weight: mergedWeight,
+                    validFrom: finalDate,
+                    sourceMsgIdsJson: msgIdsJson,
+                    consolidationType: 'standard',
+                });
+                const memoryId = primary.memoryId;
 
-                // Index to ChromaDB (v5.3: re-enabled for Librarian retrieval)
-                try {
-                    const { chromaDBOperation } = require('./memory');
-                    const idxResult = await chromaDBOperation('index_batch', {
-                        items: [{ id: `memory_${memoryId}`, text: cluster.merged_memory, metadata: { source: 'archivist_consolidate', entity_id: cat.id } }]
-                    });
-                    const chromaId = idxResult.indexed > 0 ? `memory_${memoryId}`
-                        : (idxResult.duplicates?.length > 0 ? `dup_of_${idxResult.duplicates[0].existing_id}` : null);
-                    if (chromaId) {
-                        db.prepare('UPDATE memories SET chroma_id = ? WHERE id = ?').run(chromaId, memoryId);
+                if (!primary.reused) {
+                    // Index to ChromaDB (v5.3: re-enabled for Librarian retrieval)
+                    try {
+                        const { chromaDBOperation } = require('./memory');
+                        const idxResult = await chromaDBOperation('index_batch', {
+                            items: [{ id: `memory_${memoryId}`, text: mergedText, metadata: { source: 'archivist_consolidate', entity_id: cat.id } }]
+                        });
+                        const chromaId = idxResult.indexed > 0 ? `memory_${memoryId}`
+                            : (idxResult.duplicates?.length > 0 ? `dup_of_${idxResult.duplicates[0].existing_id}` : null);
+                        if (chromaId) {
+                            db.prepare('UPDATE memories SET chroma_id = ? WHERE id = ?').run(chromaId, memoryId);
+                        }
+                    } catch (e) {
+                        console.error(`[Archivist] consolidateCategory ChromaDB index failed:`, e.message);
                     }
-                } catch (e) {
-                    console.error(`[Archivist] consolidateCategory ChromaDB index failed:`, e.message);
+                    episodesWritten++;
+                    newEpisodes.push({
+                        memoryId,
+                        memoryContent: mergedText,
+                        fragmentIds: mergedIds,
+                        correctedDate: cluster.corrected_date || null,
+                        confidence: cluster.confidence || 'medium',
+                        contradiction: cluster.contradiction || null,
+                        significance: sig,
+                        entityId: cat.id,
+                        entityName: cat.path,
+                    });
                 }
 
                 // v5.12: 共享碎片实体同步 — 碎片可能同时链接到多个entity
@@ -4359,26 +4422,28 @@ ${buildLandscapeIndex()}
                 `).all(...mergedIds, cat.id);
 
                 for (const shared of sharedEntities) {
-                    const sharedInfo = insert.run(
+                    const sharedEp = upsertLegacyEpisode(db, shared.entity_id, {
                         title,
-                        cluster.merged_memory,
-                        mergedWeight,
-                        finalDate,
-                        JSON.stringify([...allMsgIds]),
-                        shared.entity_id
-                    );
-                    console.log(`[Archivist] 星座整合 [${shared.name}(${shared.category})]: 共享episode #${sharedInfo.lastInsertRowid} (${shared.shared_count}/${mergedIds.length}个共享碎片, from ${cat.path})`);
-                    newEpisodes.push({
-                        memoryId: sharedInfo.lastInsertRowid,
-                        memoryContent: cluster.merged_memory,
-                        fragmentIds: mergedIds,
-                        correctedDate: cluster.corrected_date || null,
-                        confidence: cluster.confidence || 'medium',
-                        contradiction: cluster.contradiction || null,
-                        significance: sig,
-                        entityId: shared.entity_id,
-                        entityName: shared.name,
+                        content: mergedText,
+                        weight: mergedWeight,
+                        validFrom: finalDate,
+                        sourceMsgIdsJson: msgIdsJson,
+                        consolidationType: 'standard',
                     });
+                    if (!sharedEp.reused) {
+                        console.log(`[Archivist] 星座整合 [${shared.name}(${shared.category})]: 共享episode #${sharedEp.memoryId} (${shared.shared_count}/${mergedIds.length}个共享碎片, from ${cat.path})`);
+                        newEpisodes.push({
+                            memoryId: sharedEp.memoryId,
+                            memoryContent: mergedText,
+                            fragmentIds: mergedIds,
+                            correctedDate: cluster.corrected_date || null,
+                            confidence: cluster.confidence || 'medium',
+                            contradiction: cluster.contradiction || null,
+                            significance: sig,
+                            entityId: shared.entity_id,
+                            entityName: shared.name,
+                        });
+                    }
                 }
 
                 // Mark fragments as consolidated
@@ -4387,20 +4452,7 @@ ${buildLandscapeIndex()}
                     markStmt.run('consolidated', fid);
                 }
 
-                episodesWritten++;
-                newEpisodes.push({
-                    memoryId,
-                    memoryContent: cluster.merged_memory,
-                    fragmentIds: mergedIds,
-                    correctedDate: cluster.corrected_date || null,
-                    confidence: cluster.confidence || 'medium',
-                    contradiction: cluster.contradiction || null,
-                    significance: sig,
-                    entityId: cat.id,
-                    entityName: cat.path,
-                });
-
-                console.log(`[Archivist] 星座整合 [${cat.path}]: ${mergedIds.length}碎片 → episode #${memoryId} (sig=${sig})`);
+                console.log(`[Archivist] 星座整合 [${cat.path}]: ${mergedIds.length}碎片 → episode #${memoryId}${primary.reused ? ' (同文复用)' : ''} (sig=${sig})`);
             }
 
             // 概述更新已移除——统一由 regenerateEntityOverviews 负责
@@ -6011,6 +6063,9 @@ module.exports = {
     extractFragmentInsights: legacyOnly(extractFragmentInsights),
     regenerateEntityOverviews: legacyOnly(regenerateEntityOverviews),
     consolidateCategory: legacyOnly(consolidateCategory),
+    episodeContentHash,
+    selectConsolidationFragments,
+    upsertLegacyEpisode,
     scanContentForNewEntities: legacyOnly(scanContentForNewEntities),
 
     // 每日主角状态（cron 调用；entityProfile/lifecycle 靠「跳过主角」避让，别改成

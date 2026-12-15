@@ -17,7 +17,7 @@ async function main() {
     const mutation = require('../services/memoryFragmentMutation');
     const fragmentEvidence = require('../services/memoryFragmentEvidence');
     const { parseRelatedEntityIds } = require('../services/entityResolver');
-    const { loadUnclassifiedFragments } = require('../services/archivist');
+    const { loadUnclassifiedFragments, selectConsolidationFragments, upsertLegacyEpisode, episodeContentHash } = require('../services/archivist');
     const { requireAuth } = require('../routes/auth');
 
     assert.deepEqual(parseRelatedEntityIds('[{"id":7,"name":"Seven"},8,{"id":"7"},null]'), [7, 8]);
@@ -95,6 +95,62 @@ async function main() {
     assert.equal(nextCalled, true);
     const correctionRoute = fs.readFileSync(path.join(__dirname, '..', 'routes', 'memory-corrections.js'), 'utf8');
     assert.match(correctionRoute, /router\.post\('\/memory\/corrections', requireAuth,/);
+
+    // Issue #27: balanced consolidation window (oldest 15 + newest 15) + episode content_hash dedup
+    const issue27EntityId = Number(db.prepare(`INSERT INTO entity_profiles(
+        name,category,status,aliases,related_entities,memory_scope)
+        VALUES('Ceramic Studio','place','active','[]','[]','default')`).run().lastInsertRowid);
+    const sharedEntityId = Number(db.prepare(`INSERT INTO entity_profiles(
+        name,category,status,aliases,related_entities,memory_scope)
+        VALUES('Glaze Journal','hobby','active','[]','[]','default')`).run().lastInsertRowid);
+    const createdFragIds = [];
+    for (let i = 1; i <= 40; i++) {
+        const ts = `2026-10-01 00:${String(i).padStart(2, '0')}:00`;
+        const fid = Number(db.prepare(`INSERT INTO memory_fragments(content,type,entity,status,source_date,created_at)
+            VALUES(?, 'fact', 'Ceramic Studio', 'active', '2026-10-01', ?)`).run(`Ceramic note #${i}`, ts).lastInsertRowid);
+        db.prepare(`INSERT INTO fragment_entities(fragment_id,entity_id,relation,confidence,classified_by)
+            VALUES(?, ?, NULL, 0.8, 'test')`).run(fid, issue27EntityId);
+        createdFragIds.push(fid);
+    }
+    const balanced = selectConsolidationFragments(db, issue27EntityId, 30);
+    assert.equal(balanced.length, 30);
+    assert.equal(balanced[0].id, createdFragIds[0]);
+    assert.equal(balanced[14].id, createdFragIds[14]);
+    assert.equal(balanced[15].id, createdFragIds[25]);
+    assert.equal(balanced[29].id, createdFragIds[39]);
+
+    const epText = 'River completed forty kiln tests at Ceramic Studio across the month.';
+    const firstWrite = upsertLegacyEpisode(db, issue27EntityId, {
+        title: epText.slice(0, 50),
+        content: epText,
+        weight: 7,
+        validFrom: '2026-10-02',
+        sourceMsgIdsJson: '[1,2,3]',
+    });
+    assert.equal(firstWrite.reused, false);
+    assert.equal(firstWrite.contentHash, episodeContentHash(epText));
+    assert.equal(db.prepare('SELECT content_hash FROM memories WHERE id=?').get(firstWrite.memoryId).content_hash, firstWrite.contentHash);
+
+    const secondWrite = upsertLegacyEpisode(db, issue27EntityId, {
+        title: epText.slice(0, 50),
+        content: epText,
+        weight: 7,
+        validFrom: '2026-10-02',
+        sourceMsgIdsJson: '[4,5,6]',
+    });
+    assert.equal(secondWrite.reused, true);
+    assert.equal(secondWrite.memoryId, firstWrite.memoryId);
+    assert.equal(db.prepare("SELECT COUNT(*) n FROM memories WHERE entity_id=? AND layer='episode'").get(issue27EntityId).n, 1);
+
+    const sharedWrite = upsertLegacyEpisode(db, sharedEntityId, {
+        title: epText.slice(0, 50),
+        content: epText,
+        weight: 7,
+        validFrom: '2026-10-02',
+        sourceMsgIdsJson: '[1,2,3]',
+    });
+    assert.equal(sharedWrite.reused, false);
+    assert.notEqual(sharedWrite.memoryId, firstWrite.memoryId);
 
     console.log('memory issue regressions: ok');
 }
