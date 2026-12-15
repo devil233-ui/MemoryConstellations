@@ -61,6 +61,15 @@ function snapshotForJob(db, job) {
 
 async function enrichedSnapshotForJob(db, job, options = {}) {
     const packet = snapshotForJob(db, job);
+    if (job.stage === 'fragment_classification') {
+        const offeredEntities = db.prepare(`SELECT id,name,category,status,aliases
+            FROM entity_profiles WHERE memory_scope=? AND status IN('active','seed')
+            ORDER BY fragment_count DESC,id DESC LIMIT 40`).all(protocol.SCOPE);
+        return Object.freeze({
+            job: packet.job,
+            input: Object.freeze({ ...packet.input, offered_entities: offeredEntities }),
+        });
+    }
     if (job.stage !== 'constellation_discovery') return packet;
     const input = await discovery.enrichSnapshot(db, packet.input, options.discoveryOptions || {});
     return Object.freeze({ job: packet.job, input: Object.freeze(input) });

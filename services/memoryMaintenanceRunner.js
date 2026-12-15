@@ -12,18 +12,26 @@ const REVIEW_STAGES = Object.freeze([
     'possession_sync',
 ]);
 
-function configuredBackend(options = {}) {
+function configuredBackend(options = {}, db = null) {
     if (options.maintenanceBackend) return options.maintenanceBackend;
     if (process.env.MEMORY_MAINTENANCE_BACKEND) {
         const mod = require(process.env.MEMORY_MAINTENANCE_BACKEND);
         if (typeof mod?.propose === 'function') return mod;
         if (typeof mod?.createAdapter === 'function') return mod.createAdapter(options);
     }
-    if (process.env.ALLOW_MEMORY_CODEX_CLI !== '1') return null;
-    return require('./memoryCodexBackend').createCliAdapter({
-        cwd: process.env.MEMORY_CODEX_ISOLATED_CWD,
-        executable: process.env.MEMORY_CODEX_EXECUTABLE || 'codex',
-    });
+    if (process.env.ALLOW_MEMORY_CODEX_CLI === '1') {
+        return require('./memoryCodexBackend').createCliAdapter({
+            cwd: process.env.MEMORY_CODEX_ISOLATED_CWD,
+            executable: process.env.MEMORY_CODEX_EXECUTABLE || 'codex',
+        });
+    }
+    if (process.env.MEMORY_MAINTENANCE_ALLOW_DEFAULT_LLM !== '0') {
+        const defaultLlm = require('./memoryDefaultLlmBackend');
+        if (defaultLlm.hasDefaultLlmConfig(db)) {
+            return defaultLlm.createDefaultLlmBackend(options);
+        }
+    }
+    return null;
 }
 
 async function drainReviews(db, backend, limit, target = {}) {
@@ -63,7 +71,7 @@ async function execute(db, options = {}) {
     };
     ensureForegroundIdle();
     if (pending.messages && !targeted) result.scribe = await require('./memoryScribe').checkAndRun();
-    const backend = configuredBackend(options);
+    const backend = configuredBackend(options, db);
     if (pending.current_jobs) {
         ensureForegroundIdle();
         result.pipeline = await require('./memoryPipeline').tick(db, target);

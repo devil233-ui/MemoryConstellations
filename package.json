@@ -9,6 +9,7 @@
     "start": "node index.js",
     "setup": "bash scripts/setup.sh",
     "setup:llm": "node scripts/setup_llm.js",
+    "doctor": "node scripts/doctor.js",
     "vacuum": "node scripts/vacuum.js",
     "test:memory-modern": "node tests/modern_memory_pipeline.js",
     "test:memory-scribe-units": "node tests/memory_scribe_semantic_units.js",

@@ -19,7 +19,11 @@ Raw Messages
 ## Highlights (v128 · Modern Pipeline)
 
 - **Modern Pipeline Enabled by Default (`pipeline.mode = "modern"`)**: Runs the controlled fragment-first evidence pipeline while remaining configurable.
-- **Blank, Provider-Neutral Pluggable Executor**: The open-source default ships with no vendor, CLI, or endpoint locked in. Plug in any OpenAI-compatible API, local LLM/proxy, Gemini, AGY, or Codex CLI via settings or a custom `MEMORY_MAINTENANCE_BACKEND` module implementing `propose({ stage, job, input })`.
+- **Blank When Unconfigured, 4-Tier Pluggable Reviewer Chain**: Ships with zero hardcoded vendors or API keys. Once your LLM endpoint is configured, the maintenance runner resolves reviewers in strict priority order:
+  1. Caller-supplied `options.maintenanceBackend`;
+  2. External module `MEMORY_MAINTENANCE_BACKEND` (custom router, AGY, or external agent host);
+  3. Codex CLI (`ALLOW_MEMORY_CODEX_CLI=1`);
+  4. **Built-in lightweight HTTP reviewer fallback** ([services/memoryDefaultLlmBackend.js](services/memoryDefaultLlmBackend.js)), automatically active when a default `api_configs` row exists via `setup:llm` (opt out via `MEMORY_MAINTENANCE_ALLOW_DEFAULT_LLM=0`).
 - **Scribe Quality Guardrails**:
   - Brainstorm convergence (drops superseded drafts, keeps finalized decisions), filters transient news/appearance chatter and ephemeral mode/device commands.
   - Truncated sentence & unclosed delimiter guards, fabricated book/work title stripping (`brokenSyntax` check), and third-party assistant speculation leak rejection.
@@ -41,26 +45,21 @@ Raw Messages
 
 ---
 
-## Quick Start
+## Quick Start (3 Steps)
 
 ```bash
 git clone https://github.com/ClaraShafiq/MemoryConstellations.git
 cd MemoryConstellations
-cp .env.example .env
-cp memory_config.example.json memory_config.json
-cp core-prompt.example.txt core-prompt.txt
-npm install
+bash scripts/setup.sh
+npm start
 ```
 
-1. **Configure encryption & model adapters** (see [OSS_SETUP.md](OSS_SETUP.md) & [docs/CONFIGURATION.md](docs/CONFIGURATION.md)):
-   - Generate a 64-hex `SANCTUARY_ENCRYPTION_KEY`, set `SESSION_SECRET` and `LOGIN_PASSWORD` in `.env`.
-   - Connect your chosen LLM endpoint (`openai_compatible` or `gemini`), and optionally wire a maintenance reviewer adapter (`MEMORY_MAINTENANCE_BACKEND` or `ALLOW_MEMORY_CODEX_CLI=1`; left blank by default).
-2. **Initialize database and start**:
-   ```bash
-   DB_PATH=./memory_constellations.db npm run setup:llm
-   DB_PATH=./memory_constellations.db npm start
-   ```
-   Open `http://127.0.0.1:3000/memory.html` in your browser.
+`bash scripts/setup.sh` handles cold-start setup automatically:
+1. Copies `.env`, `memory_config.json`, and `core-prompt.txt` templates and auto-generates 64-char hex `SANCTUARY_ENCRYPTION_KEY` and `SESSION_SECRET`;
+2. Prompts interactively for `LOGIN_PASSWORD` and your LLM endpoint (`openai_compatible` or `gemini`, or reads them cleanly from pre-filled `.env` vars);
+3. Migrates SQLite to schema v128, enables modern semantic maintenance when a default model is saved, and runs `npm run doctor`.
+
+Open `http://127.0.0.1:3000/memory.html` after startup. Run `npm run doctor` anytime to inspect readiness; see [OSS_SETUP.md](OSS_SETUP.md) and [docs/CONFIGURATION.md](docs/CONFIGURATION.md) for advanced tuning.
 
 ---
 

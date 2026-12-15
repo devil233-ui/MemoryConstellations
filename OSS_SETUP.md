@@ -2,22 +2,23 @@
 
 本文从干净 clone 开始。示例使用占位配置和虚构消息；不要把现有聊天、私人画像或其他部署的数据库复制进来。
 
-## 1. 环境与下载
+## 1. 一键引导部署（推荐）
 
 - Node.js 18+
 - npm、OpenSSL、可编译 `better-sqlite3` 的工具链
-- 可选：Python 3.10+，用于 legacy 向量检索及 verified 向量发布/核验
+- 可选：Python 3.10+，用于 legacy 向量检索及 verified 向量发布/核验（未安装时仍可使用 SQL/词法与连续性藏品检索）
 
 ```bash
 git clone https://github.com/ClaraShafiq/MemoryConstellations.git
 cd MemoryConstellations
-cp .env.example .env
-cp memory_config.example.json memory_config.json
-cp core-prompt.example.txt core-prompt.txt
-npm install
+bash scripts/setup.sh
 ```
 
-## 2. 最小配置
+`setup.sh` 会自动复制模板并生成随机 `SANCTUARY_ENCRYPTION_KEY` / `SESSION_SECRET`，引导填写 `LOGIN_PASSWORD` 与 `MEMORY_LLM_*`，初始化 SQLite v128 数据库并在末尾执行 `npm run doctor` 自检。
+
+如果你偏好手动配置，可按下面第 2–3 节逐步执行。
+
+## 2. 手动配置与可选项
 
 用 `openssl rand -hex 32` 生成两个不同值，分别作为加密密钥和 session secret。编辑 `.env`：
 
@@ -51,14 +52,15 @@ MEMORY_MAINTENANCE_DAILY_CALL_LIMIT=0
 }
 ```
 
-> 默认模型执行器保持留空（不内置绑定任何供应商或 CLI）；你可随时接入自己的 OpenAI 兼容 API、本地模型、AGY 或 Codex 适配器（见 [CONFIGURATION.md](docs/CONFIGURATION.md)）。
+> 未配置模型连接时默认模型执行器保持留空（不内置绑定任何供应商或 CLI）；保存默认模型连接后即可使用内置轻量 HTTP 审查器跑通 `modern` 阶段，也可随时通过 `MEMORY_MAINTENANCE_BACKEND` 或 `ALLOW_MEMORY_CODEX_CLI=1` 接入自己的 OpenAI 兼容 API、本地模型、AGY 或 Codex 适配器（见 [CONFIGURATION.md](docs/CONFIGURATION.md)）。
 
 不要提交 `.env`、`memory_config.json`、`core-prompt.txt`、数据库、token 或登录目录。加密密钥丢失后无法解密原数据。
 
-## 3. 初始化空库
+## 3. 初始化空库与自检
 
 ```bash
 DB_PATH=./memory_constellations.db npm run setup:llm
+DB_PATH=./memory_constellations.db npm run doctor
 ```
 
 该命令从空库迁移到 schema v128，把 API key 加密写入指定数据库，并设置为默认模型连接。之后所有启动、维护和发布命令都要使用相同 `DB_PATH`。

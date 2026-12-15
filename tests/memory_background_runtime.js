@@ -55,8 +55,68 @@ async function main() {
         });
         assert.equal(child.status, 0, child.stderr || child.stdout);
 
+        // Unconfigured database keeps configuredBackend() null by default
+        assert.equal(runner.configuredBackend({}, db), null);
+
+        // Configuring default api_configs activates default_llm_http unless explicitly disabled
+        const { encryption } = require('../encryption');
+        const defaultLlm = require('../services/memoryDefaultLlmBackend');
+        const policy = require('../services/memoryCodexReviewPolicy');
+        const executor = require('../services/memoryCodexExecutor');
+        const scribe = require('../services/memoryScribe');
+        const fragmentEvidence = require('../services/memoryFragmentEvidence');
+
+        db.prepare(`INSERT INTO api_configs(name,provider,endpoint,api_key,model_name,is_default,supports_tools)
+            VALUES('default-test','openai_compatible','https://api.example.com/v1',?,'gpt-test',1,1)`)
+            .run(encryption.encrypt('test-api-key'));
+        assert.equal(runner.configuredBackend({}, db)?.name, 'default_llm_http');
+        process.env.MEMORY_MAINTENANCE_ALLOW_DEFAULT_LLM = '0';
+        assert.equal(runner.configuredBackend({}, db), null);
+        delete process.env.MEMORY_MAINTENANCE_ALLOW_DEFAULT_LLM;
+
+        // Exercise default_llm_http end-to-end via memoryCodexExecutor.runLeased on fragment_classification
+        db.prepare("INSERT OR IGNORE INTO chats(id,name) VALUES(1,'Runtime Chat')").run();
+        const mid = Number(db.prepare(`INSERT INTO messages(
+            chat_id,sender,content,timestamp,is_encrypted,message_type,status,picked_up_at)
+            VALUES(1,'user','River prefers herbal tea in the morning.','2026-12-10 08:00:00',0,'text','sent','2026-12-10 08:00:00')`).run().lastInsertRowid);
+        await scribe.runBatch(db.prepare('SELECT * FROM messages WHERE id=?').all(mid),
+            { at: '2000-01-01 00:00:00', id: 0 }, {
+                extractEntries: async () => ({
+                    entries: [{
+                        body: 'River prefers herbal tea in the morning.', memory_type: 'preference', subject: 'user',
+                        domain: 'user_statement', temporal_state: 'unknown',
+                        evidence: [{ message_id: mid, quote: 'prefers herbal tea' }],
+                    }],
+                    projections: [],
+                }),
+            });
+        const fragId = db.prepare('SELECT MAX(id) id FROM memory_fragments').get().id;
+        const claimId = fragmentEvidence.syntheticId(fragId);
+        const fakeBackend = defaultLlm.createDefaultLlmBackend({
+            callLlm: async () => ({ reply: JSON.stringify({ outcome: 'topic_only', links: [], topics: ['tea'] }) }),
+        });
+        process.env.MEMORY_MAINTENANCE_DAILY_CALL_LIMIT = '50';
+        const leased = await executor.runLeased(db, 'fragment_classification', fakeBackend, {
+            limit: 5, priorityBand: 'current', targetType: 'fragment', targetId: claimId,
+        });
+        assert.equal(leased.length, 1, JSON.stringify(leased));
+        assert.equal(leased[0].status, 'done', JSON.stringify(leased[0]));
+        assert.equal(policy.validate(await fakeBackend.propose({
+            job: { id: 99, stage: 'correction_review', target_type: 'correction', target_id: 1, input_revision: 1, input_hash: 'h' },
+            input: { id: 1, feedback: 'fix note', input_hash: 'h', target_type: 'fragment', target_id: fragId },
+        })).type, 'review_correction');
+
+        // Doctor inspection reports readiness without exposing secrets
+        process.env.SESSION_SECRET = 'test-session-secret';
+        process.env.LOGIN_PASSWORD = 'test-login-password';
+        const doc = require('../scripts/doctor').inspect({ dbPath: process.env.DB_PATH });
+        assert.equal(doc.schema_version, 128);
+        assert.equal(doc.default_llm.model, 'gpt-test');
+        assert.equal(doc.maintenance_backend, 'default_llm_http');
+        assert.equal(JSON.stringify(doc).includes('test-api-key'), false);
+
         console.log(JSON.stringify({ ok: true, schema: 128, foreground_cooldown_ms: gate.COOLDOWN_MS,
-            exact_target: targeted[0].target_id, child_exit: child.status }));
+            exact_target: targeted[0].target_id, child_exit: child.status, default_llm_verified: true }));
     } finally {
         db.close();
         fs.rmSync(testDir, { recursive: true, force: true });

@@ -19,7 +19,11 @@
 ## 核心特性（v128 · Modern Pipeline）
 
 - **默认启用 `pipeline.mode = "modern"`**：完整启用 Fragment-first 证据链与受控后台维护管线，同时支持按需回切。
-- **默认执行器留空、完全可插拔（Model-Agnostic）**：公共仓库不绑定任何单一供应商或 CLI；你可以自由接入任意 OpenAI 兼容端点、Gemini、AGY 或 Codex CLI，或通过 `MEMORY_MAINTENANCE_BACKEND` / `options.maintenanceBackend` 实现自定义适配器 `propose({ stage, job, input })`。
+- **默认留空且零配置阻塞（Model-Agnostic · 4 级可插拔执行链）**：公共仓库不绑定任何单一供应商；若未配置模型则安全留空并停止写库。配置好 `MEMORY_LLM_*` 后，维护审查器按优先级自动解析：
+  1. 代码传入的 `options.maintenanceBackend`；
+  2. 外部插件模块 `MEMORY_MAINTENANCE_BACKEND`（可接任意自定义路由器、AGY 或其他 Agent）；
+  3. Codex CLI（`ALLOW_MEMORY_CODEX_CLI=1`）；
+  4. **可选内置轻量 HTTP 审查器**（[services/memoryDefaultLlmBackend.js](services/memoryDefaultLlmBackend.js)，当数据库已配好默认 `api_configs` 时复用 `services/llm.js` 自动跑通全部 modern 审查阶段；也可设 `MEMORY_MAINTENANCE_ALLOW_DEFAULT_LLM=0` 禁用）。
 - **Scribe 提取质量护栏**：
   - 头脑风暴收敛（跳过推翻草稿，只保留拍板方案）、过滤瞬间新闻与一次性评价、跳过当场模式/设备控制指令。
   - 结构化残句拦截（未闭合分隔符 / 截断句尾）、`《》` 书名/作品名编造剥除与残句保护、第三方猜测泄露检查。
@@ -41,27 +45,21 @@
 
 ---
 
-## 快速开始
+## 快速开始（3 步启动）
 
 ```bash
 git clone https://github.com/ClaraShafiq/MemoryConstellations.git
 cd MemoryConstellations
-cp .env.example .env
-cp memory_config.example.json memory_config.json
-cp core-prompt.example.txt core-prompt.txt
-npm install
+bash scripts/setup.sh
+npm start
 ```
 
-1. **配置密钥与模型**（详见 [OSS_SETUP.md](OSS_SETUP.md) 与 [CONFIGURATION.md](docs/CONFIGURATION.md)）：
-   在 `.env` 生成随机 64 位十六进制 `SANCTUARY_ENCRYPTION_KEY`、设置 `SESSION_SECRET`、`LOGIN_PASSWORD`，并按需填入你的 LLM 端点：
-   - 对话 / Scribe 可接入任意 `openai_compatible`（包括本地 Ollama / vLLM / 反代 / API）或 `gemini`；
-   - 后台维护审查器默认留空，可按需通过 `options.maintenanceBackend`、`MEMORY_MAINTENANCE_BACKEND` 或 `ALLOW_MEMORY_CODEX_CLI=1` 插件接入。
-2. **初始化数据库与启动**：
-   ```bash
-   DB_PATH=./memory_constellations.db npm run setup:llm
-   DB_PATH=./memory_constellations.db npm start
-   ```
-   打开 `http://127.0.0.1:3000/memory.html` 即可进入星图界面。
+`bash scripts/setup.sh` 会自动完成：
+1. 复制 `.env`、`memory_config.json`、`core-prompt.txt` 模板，并自动生成随机 64 位 `SANCTUARY_ENCRYPTION_KEY` 与 `SESSION_SECRET`；
+2. 交互式引导填写 `LOGIN_PASSWORD` 与你的 LLM 连接（`openai_compatible` 或 `gemini`，也可先写入 `.env` 免交互跑完）；
+3. 初始化 SQLite v128 数据库，并在已配置模型时自动开启后台语义维护与运行 [scripts/doctor.js](scripts/doctor.js) 体检。
+
+启动后打开 `http://127.0.0.1:3000/memory.html` 即可进入星图与星环藏品柜；随时可运行 `npm run doctor` 检查部署状态。详见 [OSS_SETUP.md](OSS_SETUP.md) 与 [CONFIGURATION.md](docs/CONFIGURATION.md)。
 
 ---
 
