@@ -43,13 +43,15 @@ MEMORY_MAINTENANCE_DAILY_CALL_LIMIT=0
 ```json
 {
   "pipeline": {
-    "mode": "legacy",
+    "mode": "modern",
     "chat_read_mode": "legacy",
     "semantic_maintenance": "backfill",
     "persona_writer": { "enabled": false, "provider": "", "model": "" }
   }
 }
 ```
+
+> 默认模型执行器保持留空（不内置绑定任何供应商或 CLI）；你可随时接入自己的 OpenAI 兼容 API、本地模型、AGY 或 Codex 适配器（见 [CONFIGURATION.md](docs/CONFIGURATION.md)）。
 
 不要提交 `.env`、`memory_config.json`、`core-prompt.txt`、数据库、token 或登录目录。加密密钥丢失后无法解密原数据。
 
@@ -59,7 +61,7 @@ MEMORY_MAINTENANCE_DAILY_CALL_LIMIT=0
 DB_PATH=./memory_constellations.db npm run setup:llm
 ```
 
-该命令从空库迁移到 schema v125，把 API key 加密写入指定数据库，并设置为默认模型连接。之后所有启动、维护和发布命令都要使用相同 `DB_PATH`。
+该命令从空库迁移到 schema v128，把 API key 加密写入指定数据库，并设置为默认模型连接。之后所有启动、维护和发布命令都要使用相同 `DB_PATH`。
 
 ## 4. 运行聚焦测试
 
@@ -93,7 +95,7 @@ DB_PATH=./memory_constellations.db npm start
 curl http://127.0.0.1:3000/api/health
 ```
 
-初始响应应包含 `ok: true`、`schema_version: 125`、`chat_read_mode: legacy`、`semantic_maintenance: backfill`、各层计数和 verified 向量 blocker。健康接口不返回记忆正文。
+初始响应应包含 `ok: true`、`schema_version: 128`、`chat_read_mode: legacy`、`semantic_maintenance: backfill`、各层计数和 verified 向量 blocker。健康接口不返回记忆正文。
 
 ## 6. 接入消息与纠错证据
 

@@ -109,4 +109,77 @@ function review(db, decision) {
     })();
 }
 
-module.exports = { SCHEMA, submit, snapshot, review };
+function withdrawFragment(db, fragmentId, { reason = 'corrected_by_user', actor = 'correction' } = {}) {
+    const fid = Number(fragmentId);
+    if (!Number.isSafeInteger(fid) || fid < 1) protocol.fail('correction_fragment_invalid');
+    const row = db.prepare('SELECT id,status,content FROM memory_fragments WHERE id=?').get(fid);
+    if (!row) return { withdrawn: false, reason: 'fragment_missing' };
+    return db.transaction(() => {
+        if (!['superseded', 'deleted', 'tombstone'].includes(row.status)) {
+            db.prepare("UPDATE memory_fragments SET status='superseded' WHERE id=?").run(fid);
+        }
+        const evidence = require('./memoryFragmentEvidence');
+        const claimId = evidence.syntheticId(fid);
+        try {
+            const claim = protocol.readClaim(db, claimId);
+            if (claim.claim_status !== 'superseded') {
+                protocol.supersedeClaim(db, claimId, {
+                    expectedRevision: claim.revision,
+                    inputHash: claim.input_hash,
+                    actor,
+                });
+            }
+        } catch {}
+        try {
+            require('./memorySearchProjection').refreshClaim(db, claimId);
+        } catch {}
+        protocol.recordAction(db, 'fragment', fid, 1, 'withdraw',
+            { status: row.status, reason }, { status: 'superseded', reason }, actor);
+        return { withdrawn: true, fragment_id: fid, status: 'superseded' };
+    })();
+}
+
+function reviewPrompt(receipt) {
+    return `Review memory correction receipt #${receipt.id}.\n` +
+        `Feedback: ${receipt.feedback}\n` +
+        `Linked target: ${receipt.target_type || 'none'}:${receipt.target_id || 'none'}\n` +
+        `Return JSON: {"outcome":"accepted|rejected|needs_review","reason":"...","withdraw_fragment_ids":[]}`;
+}
+
+async function runReviewBatch(db, backend, { limit = 10, reviewer = 'correction_reviewer' } = {}) {
+    if (!backend || typeof backend.propose !== 'function') {
+        return { reviewed: 0, skipped: true, reason: 'backend_unconfigured' };
+    }
+    const jobs = protocol.leaseJobs(db, 'correction_review', { limit });
+    let reviewed = 0;
+    for (const job of jobs) {
+        try {
+            const rec = snapshot(db, job.target_id);
+            const decision = await backend.propose({
+                stage: 'correction_review',
+                job,
+                input: rec,
+                prompt: reviewPrompt(rec),
+            });
+            const outcome = ['accepted', 'rejected', 'needs_review'].includes(decision?.outcome)
+                ? decision.outcome : 'needs_review';
+            review(db, {
+                receiptId: rec.id,
+                inputHash: rec.input_hash,
+                outcome,
+                reviewer: decision?.reviewer || reviewer,
+                reason: decision?.reason || '',
+            });
+            if (outcome === 'accepted' && Array.isArray(decision?.withdraw_fragment_ids)) {
+                for (const fid of decision.withdraw_fragment_ids) withdrawFragment(db, fid);
+            }
+            protocol.finishJob(db, job, outcome === 'needs_review' ? 'needs_review' : 'done');
+            reviewed += 1;
+        } catch (err) {
+            protocol.finishJob(db, job, 'retry', err.code || 'correction_review_failed');
+        }
+    }
+    return { reviewed };
+}
+
+module.exports = { SCHEMA, submit, snapshot, review, withdrawFragment, reviewPrompt, runReviewBatch };

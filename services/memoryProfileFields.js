@@ -120,8 +120,9 @@ function selectedSeeds(db, entityId, ids) {
 
 function requireObjectiveEvidence(db, field, claims) {
     for (const claim of claims) {
-        const duty = { claim_revision: claim.revision, duty: claim.duty,
-            context_scope: claim.context_scope, state: claim.duty_state };
+        const duty = claim.duty && typeof claim.duty === 'object'
+            ? claim.duty
+            : { claim_revision: claim.revision, duty: claim.duty, context_scope: claim.context_scope, state: claim.duty_state };
         if (duty?.state !== 'supported' || Number(duty.claim_revision) !== Number(claim.revision)
             || !CONTEXT_SCOPES.includes(duty.context_scope)) protocol.fail('profile_duty_missing');
         if (!claim.node_roles?.some(row => row.role === 'subject'
@@ -298,6 +299,49 @@ function enqueueJudgment(db, entityId, { priority = protocol.BACKFILL_JOB_PRIORI
     return { entity_id: entityId, input_hash: input.input_hash, state };
 }
 
+function ready(db) {
+    return !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_profile_field_publications'").get();
+}
+
+function maybeQueueJudgmentForEntity(db, entityId, { newFragmentIds = [], priority = protocol.LIVE_JOB_PRIORITY,
+    reason = '', now = Date.now() } = {}) {
+    if (!ready(db) || !Number.isSafeInteger(Number(entityId)) || Number(entityId) < 1) {
+        return { outcome: 'skipped', reason: 'ineligible' };
+    }
+    const eid = Number(entityId);
+    let input;
+    try {
+        input = projection.snapshot(db, eid, 'judgment');
+    } catch {
+        return { outcome: 'skipped', reason: 'ineligible' };
+    }
+    if (!input?.entity) return { outcome: 'skipped', reason: 'ineligible' };
+
+    const current = readField(db, eid, 'judgment');
+    const maxKnownSeed = (input.seeds || []).reduce((acc, row) => Math.max(acc, Number(row.source_message_id || 0)), 0);
+    const hasNewClaims = (input.claims || []).some(c =>
+        !newFragmentIds.length || newFragmentIds.includes(Number(c.id)) || newFragmentIds.includes(Number(c.fragment_id))
+    );
+    const hasNewAssistantAttitude = (input.claims || []).some(c =>
+        c.domain === 'companion_opinion'
+        && (c.sources || []).some(s => s.speaker === 'assistant' && Number(s.message_id || 0) > maxKnownSeed)
+    );
+
+    if (!hasNewAssistantAttitude && (!current && !hasNewClaims)) {
+        return { outcome: 'no_change', reason: 'no_new_assistant_attitude' };
+    }
+
+    const job = protocol.enqueueJob(db, {
+        stage: 'profile_judgment',
+        targetType: 'entity',
+        targetId: eid,
+        inputRevision: 1,
+        inputHash: input.input_hash,
+        priority,
+    });
+    return { outcome: 'queued', entity_id: eid, reason: String(reason || '').trim() || 'assistant_attitude_detected', job_id: job?.id || null, at: now };
+}
+
 function enqueueFields(db, entityId, { priority = protocol.BACKFILL_JOB_PRIORITY } = {}) {
     const facts = projection.snapshot(db, entityId, 'facts');
     const status = projection.snapshot(db, entityId, 'status');
@@ -309,4 +353,4 @@ function enqueueFields(db, entityId, { priority = protocol.BACKFILL_JOB_PRIORITY
 }
 
 module.exports = { SCHEMA, SOURCE_PRIORITY_SCHEMA, OBJECTIVE_PRODUCERS, FACET_LIMIT,
-    fieldId, decodeItems, readField, recordJudgmentSeed, publish, enqueueJudgment, enqueueFields };
+    ready, fieldId, decodeItems, readField, recordJudgmentSeed, publish, enqueueJudgment, maybeQueueJudgmentForEntity, enqueueFields };

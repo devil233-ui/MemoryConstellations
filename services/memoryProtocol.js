@@ -8,6 +8,7 @@ const { encryption } = require('../encryption');
 const SCOPE = 'default';
 const LIVE_JOB_PRIORITY = 100;
 const BACKFILL_JOB_PRIORITY = -1;
+const MAX_JOB_ATTEMPTS = 5;
 const DOMAINS = Object.freeze([
     'user_statement', 'observed_activity', 'interaction', 'companion_opinion',
     'inference', 'fiction', 'third_party', 'legacy_unverified', 'correction',
@@ -416,19 +417,42 @@ function leaseJobs(db, stage, { limit = 20, leaseMs = 120000, now = Date.now(), 
         const claim = db.prepare(`UPDATE memory_jobs SET status='running',lease_token=?,lease_until=?,attempts=attempts+1,updated_at=?
             WHERE id=? AND status IN('queued','retry') AND (lease_until IS NULL OR lease_until<?)`);
         return rows.filter(row => claim.run(token, now + leaseMs, now, row.id, now).changes === 1)
-            .map(row => ({ ...row, lease_token: token, lease_until: now + leaseMs }));
+            .map(row => ({ ...row, attempts: Number(row.attempts || 0) + 1, lease_token: token, lease_until: now + leaseMs }));
     })();
 }
 
-function finishJob(db, job, outcome, errorCode = null) {
-    const allowed = ['done','no_change','retry','needs_review','failed','skipped'];
-    if (!allowed.includes(outcome)) fail('memory_job_outcome_invalid');
-    const changed = db.prepare(`UPDATE memory_jobs SET status=?,error_code=?,lease_token=NULL,lease_until=NULL,
-        next_attempt_at=?,updated_at=? WHERE id=? AND status='running' AND lease_token=? AND input_hash=?`).run(
-        outcome, errorCode, outcome === 'retry' ? Date.now() + 60000 : 0, Date.now(),
-        job.id, job.lease_token, job.input_hash,
+function renewJobLease(db, job, { leaseMs = 120000, now = Date.now() } = {}) {
+    const nextUntil = now + Math.max(5000, Number(leaseMs) || 120000);
+    const changed = db.prepare(`UPDATE memory_jobs SET lease_until=?,updated_at=?
+        WHERE id=? AND status='running' AND lease_token=? AND input_hash=?`).run(
+        nextUntil, now, job.id, job.lease_token, job.input_hash,
     );
     if (changed.changes !== 1) fail('memory_job_lease_lost');
+    return { ...job, lease_until: nextUntil };
+}
+
+function finishJob(db, job, outcome, errorCode = null, { retryMs = 60000 } = {}) {
+    const allowed = ['done','no_change','retry','needs_review','failed','skipped'];
+    if (!allowed.includes(outcome)) fail('memory_job_outcome_invalid');
+    const now = Date.now();
+    const row = db.prepare(`SELECT attempts FROM memory_jobs
+        WHERE id=? AND status='running' AND lease_token=? AND input_hash=?`).get(
+        job.id, job.lease_token, job.input_hash,
+    );
+    if (!row) fail('memory_job_lease_lost');
+    let finalOutcome = outcome;
+    let finalError = errorCode;
+    if (outcome === 'retry' && Number(row.attempts || 0) >= MAX_JOB_ATTEMPTS) {
+        finalOutcome = 'needs_review';
+        finalError = errorCode ? `${errorCode}_max_retries` : 'max_retries_exceeded';
+    }
+    const nextAttempt = finalOutcome === 'retry' ? now + Math.max(1000, Number(retryMs) || 60000) : 0;
+    const changed = db.prepare(`UPDATE memory_jobs SET status=?,error_code=?,lease_token=NULL,lease_until=NULL,
+        next_attempt_at=?,updated_at=? WHERE id=? AND status='running' AND lease_token=? AND input_hash=?`).run(
+        finalOutcome, finalError, nextAttempt, now, job.id, job.lease_token, job.input_hash,
+    );
+    if (changed.changes !== 1) fail('memory_job_lease_lost');
+    return { status: finalOutcome, error_code: finalError };
 }
 
 function recordAction(db, type, id, revision, action, before, after, actor) {
@@ -458,10 +482,10 @@ function claimsForFragment(db, fragmentId) {
 }
 
 module.exports = {
-    SCHEMA, SCOPE, LIVE_JOB_PRIORITY, BACKFILL_JOB_PRIORITY, DOMAINS, SUBJECT_KINDS, TEMPORAL_STATES,
+    SCHEMA, SCOPE, LIVE_JOB_PRIORITY, BACKFILL_JOB_PRIORITY, MAX_JOB_ATTEMPTS, DOMAINS, SUBJECT_KINDS, TEMPORAL_STATES,
     DUTIES, CONTEXT_SCOPES, fail, hash, encrypt, decrypt,
     messageText, messageFingerprint, normalizeSpeaker, captureSource, createClaim, readClaim,
     sourcesCurrent, reviewClaim, setDuty, eligible, supersedeClaim, claimsForFragment,
-    enqueueJob, resolveJobPriority, leaseJobs,
+    enqueueJob, resolveJobPriority, leaseJobs, renewJobLease,
     finishJob, recordAction, tracked,
 };

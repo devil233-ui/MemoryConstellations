@@ -49,21 +49,26 @@ const manageUserState = {
             description: `维护你对User的认知。不是数据库日志——是你对User的关心和观察。
 
 四种用法：
-1. action="set" — User的状态变了（生理期、搬家、情绪波动…），记下内容和预计持续时间
-2. action="update" — 之前记的状态不对了，改内容或到期时间
-3. action="resolve" — 某件事结束了（月经走了、搬完了、情绪过去了），写个收尾
-4. action="update_overview" — 你了解到某个人的近况变了（如"某个朋友回国了"），直接更新星座描述。这会立刻修正你对该实体的认知，不等深循环。entity 填名字，overview 写新的完整描述。`,
+1. action="set" — User的状态变了（生理期、搬家、情绪波动…），记下内容和预计持续时间（可选 schedule）
+2. action="update" — 之前记的状态不对了，用 state_id 或 match_text 定位后改内容、schedule 或到期时间
+3. action="resolve" — 某件事结束了，用 state_id 或 match_text 写个收尾
+4. action="delete" — 发现误记或明确不再成立的状态，用 state_id 或 match_text 删除
+5. action="update_overview" — 你了解到某个实体的近况变了，触发刷新星座描述。`,
             parameters: {
                 type: 'OBJECT',
                 properties: {
                     action: {
                         type: 'STRING',
-                        description: 'set / update / resolve / update_overview',
-                        enum: ['set', 'update', 'resolve', 'update_overview'],
+                        description: 'set / update / resolve / delete / update_overview',
+                        enum: ['set', 'update', 'resolve', 'delete', 'update_overview'],
                     },
                     state_id: {
                         type: 'INTEGER',
-                        description: '要修改的状态ID（update/resolve 时必填）。从系统提示的当前状态段落获取。',
+                        description: '要修改的状态ID（或改用 match_text 模糊定位）。',
+                    },
+                    match_text: {
+                        type: 'STRING',
+                        description: '当未提供 state_id 时，按子串匹配当前活跃状态。',
                     },
                     content: {
                         type: 'STRING',
@@ -71,7 +76,11 @@ const manageUserState = {
                     },
                     expires_at: {
                         type: 'STRING',
-                        description: 'ISO 8601 格式过期时间。set/update 时必填。最长90天。',
+                        description: 'ISO 8601 格式过期时间。最长90天；若未传默认48小时兜底。',
+                    },
+                    schedule: {
+                        type: 'STRING',
+                        description: '可选提醒或周期规则（如 daily / cron）。',
                     },
                     resolve_reason: {
                         type: 'STRING',
@@ -98,14 +107,30 @@ const manageUserState = {
         const nowISO = sqlNow();
 
         try {
+            // Helper to resolve state_id or match_text
+            const resolveTargetState = () => {
+                if (args.state_id) {
+                    return db.prepare('SELECT * FROM user_model WHERE id = ? AND type = ? AND status = ?')
+                        .get(args.state_id, 'current_state', 'active');
+                }
+                if (args.match_text && String(args.match_text).trim()) {
+                    const needle = String(args.match_text).trim().toLowerCase();
+                    const actives = db.prepare("SELECT * FROM user_model WHERE type = 'current_state' AND status = 'active' ORDER BY id DESC").all();
+                    const exact = actives.filter(r => String(r.content || '').toLowerCase().includes(needle));
+                    if (exact.length === 1) return exact[0];
+                    if (exact.length > 1) return { ambiguous: true, matches: exact };
+                }
+                return null;
+            };
+
             // ── set ──
             if (action === 'set') {
-                if (!args.content || !args.expires_at) {
-                    return { success: false, formatted: '新建状态需要 content 和 expires_at。' };
+                if (!args.content) {
+                    return { success: false, formatted: '新建状态需要 content。' };
                 }
 
                 const content = args.content.slice(0, 500);
-                let expiresAt = args.expires_at;
+                let expiresAt = args.expires_at || sqlTimeAhead(48 * 60 * 60 * 1000);
 
                 // Validate expires_at is parseable
                 const expiresDate = new Date(expiresAt);
@@ -160,15 +185,14 @@ const manageUserState = {
                     console.log(`[manageUserState] auto-resolved #${supersededId} (superseded by new set)`);
                 }
 
-                const { createEntry } = require('../cognitiveModel');
-                const id = createEntry('current_state', content, {
-                    confidence: 0.85,
-                    source_quality: 'direct_statement',
-                    created_by: 'chat_companion',
-                    expires_at: expiresAt,
-                    tags: ['current_state', 'companion_observation'],
-                    decay_params: {},  // v5.0: TTL is now in expires_at, decay_params kept for compat
-                });
+                const inserted = db.prepare(`INSERT INTO user_model(
+                    type,content,confidence,source_quality,created_by,expires_at,tags,decay_params,status,created_at,updated_at)
+                    VALUES('current_state',?,?, 'direct_statement','chat_companion',?, ?, '{}', 'active', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`)
+                    .run(content, 0.85, expiresAt, JSON.stringify(['current_state', 'companion_observation']));
+                const id = Number(inserted.lastInsertRowid);
+                if (args.schedule && String(args.schedule).trim()) {
+                    db.prepare('UPDATE user_model SET schedule = ? WHERE id = ?').run(String(args.schedule).trim().slice(0, 120), id);
+                }
 
                 console.log(`[manageUserState] set #${id} by chat Companion: "${content.slice(0, 60)}" expires=${expiresAt}`);
                 return {
@@ -179,18 +203,19 @@ const manageUserState = {
 
             // ── update ──
             if (action === 'update') {
-                if (!args.state_id) {
-                    return { success: false, formatted: 'update 需要 state_id。' };
+                if (!args.state_id && !args.match_text) {
+                    return { success: false, formatted: 'update 需要 state_id 或 match_text。' };
                 }
-                if (!args.content && !args.expires_at) {
-                    return { success: false, formatted: 'update 至少需要 content 或 expires_at 其中之一。' };
+                if (!args.content && !args.expires_at && !args.schedule) {
+                    return { success: false, formatted: 'update 至少需要 content、expires_at 或 schedule 其中之一。' };
                 }
 
-                const existing = db.prepare(
-                    'SELECT * FROM user_model WHERE id = ? AND type = ? AND status = ?'
-                ).get(args.state_id, 'current_state', 'active');
+                const existing = resolveTargetState();
+                if (existing?.ambiguous) {
+                    return { success: false, formatted: `match_text 命中了多条状态（${existing.matches.map(m => `#${m.id}`).join(', ')}），请指定 state_id。` };
+                }
                 if (!existing) {
-                    return { success: false, formatted: `未找到活跃状态 #${args.state_id}。它可能已经过期或被删除了。` };
+                    return { success: false, formatted: `未找到匹配的活跃状态。它可能已经过期或被删除了。` };
                 }
 
                 // Rate limit for chat Companion: same state_id, 30min cooldown
@@ -200,7 +225,7 @@ const manageUserState = {
                     if (minutesSince < 30 && existing.created_by === 'chat_companion') {
                         return {
                             success: false,
-                            formatted: `状态 #${args.state_id} 刚刚在 ${Math.round(minutesSince)} 分钟前更新过。除非User明确要求，请至少等30分钟再更新同一条状态。`,
+                            formatted: `状态 #${existing.id} 刚刚在 ${Math.round(minutesSince)} 分钟前更新过。除非User明确要求，请至少等30分钟再更新同一条状态。`,
                         };
                     }
                 }
@@ -216,46 +241,73 @@ const manageUserState = {
                     updates.expires_at = expiresDate > maxExpiry ? sqlTimeAhead(90 * DAY_MS) : args.expires_at;
                 }
 
-                const { updateEntry } = require('../cognitiveModel');
-                updateEntry(args.state_id, updates);
+                if (Object.keys(updates).length) {
+                    const sets = Object.keys(updates).map(k => `${k} = ?`).concat('updated_at = CURRENT_TIMESTAMP');
+                    db.prepare(`UPDATE user_model SET ${sets.join(', ')} WHERE id = ?`)
+                        .run(...Object.values(updates), existing.id);
+                }
+                if (args.schedule !== undefined) {
+                    db.prepare('UPDATE user_model SET schedule = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
+                        .run(args.schedule ? String(args.schedule).trim().slice(0, 120) : null, existing.id);
+                    updates.schedule = args.schedule;
+                }
 
                 const changed = Object.keys(updates).join(', ');
-                console.log(`[manageUserState] update #${args.state_id}: ${changed}`);
+                console.log(`[manageUserState] update #${existing.id}: ${changed}`);
                 return {
                     success: true,
-                    formatted: `已更新状态 #${args.state_id}（修改了：${changed}）。`,
+                    formatted: `已更新状态 #${existing.id}（修改了：${changed}）。`,
                 };
             }
 
             // ── resolve ──
             if (action === 'resolve') {
-                if (!args.state_id) {
-                    return { success: false, formatted: 'resolve 需要 state_id。' };
+                if (!args.state_id && !args.match_text) {
+                    return { success: false, formatted: 'resolve 需要 state_id 或 match_text。' };
                 }
                 if (!args.resolve_reason) {
                     return { success: false, formatted: 'resolve 需要 resolve_reason——请简短说明为什么结束这条状态。' };
                 }
 
-                const existing = db.prepare(
-                    'SELECT * FROM user_model WHERE id = ? AND type = ? AND status = ?'
-                ).get(args.state_id, 'current_state', 'active');
+                const existing = resolveTargetState();
+                if (existing?.ambiguous) {
+                    return { success: false, formatted: `match_text 命中了多条状态（${existing.matches.map(m => `#${m.id}`).join(', ')}），请指定 state_id。` };
+                }
                 if (!existing) {
-                    return { success: false, formatted: `未找到活跃状态 #${args.state_id}。` };
+                    return { success: false, formatted: `未找到匹配的活跃状态。` };
                 }
 
                 const reason = args.resolve_reason.slice(0, 200);
                 db.prepare(`UPDATE user_model SET status = 'resolved', resolved_at = ?,
                     resolve_reason = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`)
-                    .run(nowISO, `chat_companion: ${reason}`, args.state_id);
+                    .run(nowISO, `chat_companion: ${reason}`, existing.id);
 
-                console.log(`[manageUserState] resolve #${args.state_id}: "${reason.slice(0, 60)}"`);
+                console.log(`[manageUserState] resolve #${existing.id}: "${reason.slice(0, 60)}"`);
                 return {
                     success: true,
-                    formatted: `已结束状态 #${args.state_id}：${reason}。`,
+                    formatted: `已结束状态 #${existing.id}：${reason}。`,
                 };
             }
 
-            // ── update_overview (v5.2) ──
+            // ── delete ──
+            if (action === 'delete') {
+                if (!args.state_id && !args.match_text) {
+                    return { success: false, formatted: 'delete 需要 state_id 或 match_text。' };
+                }
+                const existing = resolveTargetState();
+                if (existing?.ambiguous) {
+                    return { success: false, formatted: `match_text 命中了多条状态（${existing.matches.map(m => `#${m.id}`).join(', ')}），请指定 state_id。` };
+                }
+                if (!existing) {
+                    return { success: false, formatted: `未找到要删除的活跃状态。` };
+                }
+                db.prepare(`UPDATE user_model SET status = 'superseded', resolved_at = ?,
+                    resolve_reason = 'deleted_by_tool', updated_at = CURRENT_TIMESTAMP WHERE id = ?`)
+                    .run(nowISO, existing.id);
+                return { success: true, formatted: `已删除状态 #${existing.id}。` };
+            }
+
+            // ── update_overview (v5.2 / modern queue-aware) ──
             if (action === 'update_overview') {
                 if (!args.entity || !args.overview) {
                     return { success: false, formatted: 'update_overview 需要 entity（实体名）和 overview（新的完整描述）。' };
@@ -267,7 +319,6 @@ const manageUserState = {
                 let entity = db.prepare('SELECT * FROM entity_profiles WHERE name = ? AND status IN (?,?)')
                     .get(entityName, 'active', 'seed');
                 if (!entity) {
-                    // Try alias match
                     const all = db.prepare('SELECT * FROM entity_profiles WHERE status IN (?,?)').all('active', 'seed');
                     for (const e of all) {
                         try {
@@ -283,6 +334,24 @@ const manageUserState = {
                     return { success: false, formatted: `未找到名为"${entityName}"的星座。请检查名字是否正确——需要精确匹配星座名或别称。` };
                 }
 
+                let modernMode = false;
+                try {
+                    modernMode = require('../memoryConfig').getConfig()?.pipeline?.mode === 'modern';
+                } catch {}
+
+                if (modernMode) {
+                    const protocol = require('../memoryProtocol');
+                    protocol.enqueueJob(db, {
+                        stage: 'profile_projection',
+                        targetType: 'entity',
+                        targetId: entity.id,
+                        inputRevision: 1,
+                        inputHash: protocol.hash({ entity_id: entity.id, overview_hint: newOverview }),
+                        priority: protocol.LIVE_JOB_PRIORITY,
+                    });
+                    return { success: true, queued: true, formatted: `已将「${entity.name}」的近况变化加入现代管道队列以重算事实与近况。` };
+                }
+
                 db.prepare(`UPDATE entity_profiles SET facts = ?, overview_updated_at = datetime('now'),
                     updated_at = datetime('now') WHERE id = ?`).run(newOverview, entity.id);
                 db.prepare(`INSERT INTO ontology_changelog (action, category_path, detail, confidence, status)
@@ -293,7 +362,7 @@ const manageUserState = {
                 return { success: true, formatted: `已更新「${entity.name}」的星座描述。` };
             }
 
-            return { success: false, formatted: `未知操作 "${action}"。可用：set / update / resolve / update_overview。` };
+            return { success: false, formatted: `未知操作 "${action}"。可用：set / update / resolve / delete / update_overview。` };
 
         } catch (e) {
             console.error('[manageUserState] error:', e.message);

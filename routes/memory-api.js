@@ -12,6 +12,8 @@ const { sqlNow, formatUtcInAppTimeZone } = require('../utils/time');
 const { validateEndpoint, buildSafeUrl } = require('../utils/ssrf-guard');
 const { getDecayLambda, normalizeEmotionalWeight } = require('../utils/emotionalWeight');
 const MEMORY_API = require('../shared/memoryRoutes');
+const memoryPossessions = require('../services/memoryPossessions');
+const memoryContinuity = require('../services/memoryContinuity');
 
 const router = express.Router();
 
@@ -347,6 +349,13 @@ router.get(MEMORY_API.universe, requireAuth, (req, res) => {
             role: ent.name === USER.name ? 'user' : 'ai',
         }));
 
+        const collectionsByEntity = new Map();
+        try {
+            for (const col of memoryContinuity.listCollectionsForApi(db)) {
+                if (col.entity_id) collectionsByEntity.set(Number(col.entity_id), col);
+            }
+        } catch {}
+
         // Build constellations: each entity = one constellation with its linked fragments as stars
         const maxFrags = Math.max(1, ...normalEntities.map(e => e.fragment_count || 0));
 
@@ -430,7 +439,7 @@ router.get(MEMORY_API.universe, requireAuth, (req, res) => {
                 // Entity-specific fields
                 facts: ent.facts || '',
                 judgment: ent.judgment || '',
-                talking_points: ent.talking_points || '[]',
+                collection: collectionsByEntity.get(Number(ent.id)) || null,
                 category: cat,
                 subcategory: ent.subcategory || '',
                 galaxyLabel: GALAXY_LABELS[cat] || cat,
@@ -478,68 +487,68 @@ router.get(MEMORY_API.universe, requireAuth, (req, res) => {
             let color = '#8ab4ff';
             switch (r.action) {
                 case 'emergent_constellation':
-                    text = `🌟 新星座诞生：<strong>"${detail?.name || '?'}"</strong> — ${(detail?.reason || '').slice(0, 80)}`;
+                    text = `✦ 新星座诞生：<strong>"${detail?.name || '?'}"</strong> — ${(detail?.reason || '').slice(0, 80)}`;
                     color = '#ffd580';
                     break;
                 case 'seed_merge':
-                    text = `🔗 合并星座：<strong>"${detail?.victim || '?'}"</strong> 并入 "${detail?.survivor || '?'}"`;
+                    text = `◇ 合并星座：<strong>"${detail?.victim || '?'}"</strong> 并入 "${detail?.survivor || '?'}"`;
                     color = '#c4a3f5';
                     break;
                 case 'seed_unmerge':
-                    text = `↩️ 撤销误合并：<strong>"${detail?.restored || '?'}"</strong> 恢复独立`;
+                    text = `↺ 撤销误合并：<strong>"${detail?.restored || '?'}"</strong> 恢复独立`;
                     color = '#ffd580';
                     break;
                 case 'entity_bridges':
-                    text = `🌉 发现 <strong>${detail?.count || '?'}</strong> 对星座关联`;
+                    text = `◈ 发现 <strong>${detail?.count || '?'}</strong> 对星座关联`;
                     color = '#8ab4ff';
                     break;
                 case 'episode_audit': {
                     const v = detail?.verdict;
-                    const emoji = v === 'fabricated' ? '⚠️' : v === 'confirmed' ? '✅' : '🔍';
-                    text = `${emoji} 记忆审计：${v === 'fabricated' ? '发现编造记忆' : v === 'confirmed' ? '确认记忆真实' : '审计'}`;
+                    const mark = v === 'fabricated' ? '!' : v === 'confirmed' ? '✓' : '·';
+                    text = `${mark} 记忆审计：${v === 'fabricated' ? '发现编造记忆' : v === 'confirmed' ? '确认记忆真实' : '审计'}`;
                     if (detail?.reason) text += ` — ${detail.reason.slice(0, 60)}`;
                     color = v === 'fabricated' ? '#ff9d8a' : '#5ee8b0';
                     break;
                 }
                 case 'consolidate_category':
-                    text = `📝 整理了 <strong>"${r.category_path || '?'}"</strong> 的记忆碎片`;
+                    text = `· 整理了 <strong>"${r.category_path || '?'}"</strong> 的记忆碎片`;
                     color = '#5ee8b0';
                     break;
                 case 'auto_merge':
                 case 'merge_executed':
-                    text = `合并重叠类别：<strong>"${detail?.victim || '?'}"</strong> → "${detail?.survivor || '?'}"`;
+                    text = `◇ 合并重叠类别：<strong>"${detail?.victim || '?'}"</strong> → "${detail?.survivor || '?'}"`;
                     color = '#c4a3f5';
                     break;
                 case 'category_created':
-                    text = `💡 发现新主题：<strong>"${r.category_path || '?'}"</strong>`;
+                    text = `✦ 发现新主题：<strong>"${r.category_path || '?'}"</strong>`;
                     color = '#ffd580';
                     break;
                 case 'deep_cycle':
-                    text = `🌙 深循环完成：LLM <strong>${detail?.llm_calls || '?'}</strong> 次，未分类 ${detail?.unclassified_remaining ?? '?'}，种子 ${detail?.seeds_remaining ?? '?'}`;
+                    text = `☾ 深循环完成：LLM <strong>${detail?.llm_calls || '?'}</strong> 次，未分类 ${detail?.unclassified_remaining ?? '?'}，种子 ${detail?.seeds_remaining ?? '?'}`;
                     color = '#8ab4ff';
                     break;
                 case 'classify':
-                    text = `🪐 分类碎片：<strong>${detail?.count || '?'}</strong> 条归入 ${detail?.constellations || '?'} 个星座`;
+                    text = `◎ 分类碎片：<strong>${detail?.count || '?'}</strong> 条归入 ${detail?.constellations || '?'} 个星座`;
                     color = '#5ee8b0';
                     break;
                 case 'rematch':
-                    text = `🔗 字面回补：<strong>${detail?.count || '?'}</strong> 条碎片归位`;
+                    text = `· 字面回补：<strong>${detail?.count || '?'}</strong> 条碎片归位`;
                     color = '#89c4ff';
                     break;
                 case 'semantic_rematch':
-                    text = `🔮 语义回补：<strong>${detail?.count || '?'}</strong> 条描述性提及归位`;
+                    text = `◈ 语义回补：<strong>${detail?.count || '?'}</strong> 条描述性提及归位`;
                     color = '#b8a9ff';
                     break;
                 case 'insights':
-                    text = `💭 碎片洞察：提取 <strong>${detail?.count || '?'}</strong> 条行为模式`;
+                    text = `○ 碎片洞察：提取 <strong>${detail?.count || '?'}</strong> 条行为模式`;
                     color = '#ffb3d4';
                     break;
                 case 'entity_relation':
-                    text = `👤 更新人物关系：<strong>${detail?.entity_name || '?'}</strong>`;
+                    text = `◇ 更新人物关系：<strong>${detail?.entity_name || '?'}</strong>`;
                     color = '#ffb3d4';
                     break;
                 case 'memory_correction':
-                    text = `✏️ 修正记忆：<strong>"${(detail?.wrong || '?').slice(0, 40)}"</strong> → "${(detail?.correct || '?').slice(0, 40)}"`;
+                    text = `· 修正记忆：<strong>"${(detail?.wrong || '?').slice(0, 40)}"</strong> → "${(detail?.correct || '?').slice(0, 40)}"`;
                     color = '#ff9d8a';
                     break;
                 default:
@@ -572,13 +581,19 @@ router.get(MEMORY_API.universe, requireAuth, (req, res) => {
             tags: safeJsonParse(p.tags) || [],
         }));
 
+        let possessions = { active: [], retired: [] };
+        try { possessions = memoryPossessions.listForUi(db); } catch {}
+        let collections = [];
+        try { collections = memoryContinuity.listCollectionsForApi(db); } catch {}
+
         res.json({
             constellations,
             core,
             cognitiveModel,
             patterns,
+            possessions,
+            collections,
             archlog,
-            mergeProposals,
             entities: constellations.map(c => ({ id: c.id, name: c.label, category: c.category, overview: c.description, fragmentIds: c.stars.map(s => s.id) })),
             total_fragments: constellations.reduce((s, c) => s + c.stars.length, 0),
             total_categories: constellations.length,
@@ -587,6 +602,35 @@ router.get(MEMORY_API.universe, requireAuth, (req, res) => {
     } catch (e) {
         console.error('[universe API] failed:', e.message);
         res.status(500).json({ error: e.message });
+    }
+});
+
+// GET /api/memory/possessions — 持有物与淘汰替换链
+router.get(MEMORY_API.possessions, requireAuth, (req, res) => {
+    try {
+        return res.json(memoryPossessions.listForUi(getDb()));
+    } catch (e) {
+        return res.status(500).json({ error: e.message });
+    }
+});
+
+// GET /api/memory/collections — 收藏列表
+router.get(MEMORY_API.collections, requireAuth, (req, res) => {
+    try {
+        return res.json({ collections: memoryContinuity.listCollectionsForApi(getDb()) });
+    } catch (e) {
+        return res.status(500).json({ error: e.message });
+    }
+});
+
+// GET /api/memory/collections/:id — 单个收藏与成员状态变迁时间线
+router.get(MEMORY_API.collectionPattern, requireAuth, (req, res) => {
+    try {
+        const detail = memoryContinuity.getCollectionDetail(getDb(), req.params.id);
+        if (!detail) return res.status(404).json({ error: 'collection_not_found' });
+        return res.json({ collection: detail });
+    } catch (e) {
+        return res.status(500).json({ error: e.message });
     }
 });
 

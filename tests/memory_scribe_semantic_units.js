@@ -9,7 +9,7 @@ async function main() {
     const db = initDatabase();
     const scribe = require('../services/memoryScribe');
 
-    assert.equal(db.prepare('SELECT MAX(version) version FROM schema_version').get().version, 126);
+    assert.equal(db.prepare('SELECT MAX(version) version FROM schema_version').get().version, 128);
     assert.equal(scribe.CONTRACT, 'complete-semantic-unit-v4');
     db.prepare("INSERT OR IGNORE INTO chats(id,name) VALUES(1,'Fictional Harbor Workshop')").run();
 
@@ -77,7 +77,7 @@ async function main() {
     assert.match(prompt.system, /only controls the current interaction mode/);
     assert.match(prompt.system, /do not manufacture an event merely because the interaction ended/);
 
-    console.log(JSON.stringify({ ok: true, schema: 126, contract: scribe.CONTRACT,
+    console.log(JSON.stringify({ ok: true, schema: 128, contract: scribe.CONTRACT,
         attempts: result.extraction_attempts, observations: result.observations_written }));
 }
 

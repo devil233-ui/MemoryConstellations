@@ -19,6 +19,15 @@ CREATE INDEX IF NOT EXISTS idx_memory_episode_candidates_status
     ON memory_episode_candidates(status,updated_at);
 `;
 
+function temporalCompatible(states = []) {
+    const clean = [...new Set((states || []).map(s => String(s || 'unknown').trim()).filter(Boolean))];
+    if (clean.includes('completed') && clean.includes('cancelled')) return false;
+    const hasHistorical = clean.includes('historical');
+    const hasCurrent = clean.some(s => ['planned', 'in_progress', 'completed'].includes(s));
+    if (hasHistorical && hasCurrent) return false;
+    return true;
+}
+
 function create(db, claimIds) {
     const ids = [...new Set(claimIds || [])].sort((a, b) => a - b);
     if (!ids.length) protocol.fail('episode_claims_required');
@@ -29,8 +38,13 @@ function create(db, claimIds) {
             protocol.fail('episode_claim_not_ready');
         return { claim, state };
     });
+    if (!temporalCompatible(claims.map(item => item.claim.temporal_state))) {
+        protocol.fail('episode_temporal_conflict');
+    }
     const entities = [...new Set(claims.flatMap(item => item.state.entity_ids))].sort((a, b) => a - b);
-    const transient = entities.length === 0 || claims.some(item => ['planned', 'in_progress'].includes(item.claim.temporal_state));
+    const hasCompleted = claims.some(item => item.claim.temporal_state === 'completed');
+    const hasInProgress = claims.some(item => ['planned', 'in_progress'].includes(item.claim.temporal_state));
+    const transient = entities.length === 0 || (hasInProgress && !hasCompleted);
     const inputHash = protocol.hash(claims.map(item => ({
         id: item.claim.id, revision: item.claim.revision, input_hash: item.claim.input_hash,
         evidence_state: item.state.state, entity_ids: item.state.entity_ids,
@@ -59,4 +73,4 @@ function snapshot(db, candidateId) {
     };
 }
 
-module.exports = { SCHEMA, create, snapshot };
+module.exports = { SCHEMA, temporalCompatible, create, snapshot };

@@ -119,6 +119,20 @@ canvas { position: absolute; top: 0; left: 0; pointer-events: none; }
 }
 #panel-close:hover { color: rgba(190, 210, 255, 0.65); }
 
+/* ── 3-way tab bar (事实 / 近况 / 私语) ── */
+.p-view-tabs { display: flex; gap: 3px; margin: 6px 0 8px; }
+.p-view-tab {
+    flex: 1; background: rgba(255,255,255,0.03); border: 1px solid rgba(130,160,240,0.12);
+    border-radius: 7px; padding: 4px 0; font-family: inherit; font-size: 10px;
+    color: rgba(165,185,235,0.58); cursor: pointer; transition: all .2s;
+}
+.p-view-tab:hover { color: rgba(210,225,255,0.85); background: rgba(255,255,255,0.07); }
+.p-view-tab.active { color: rgba(220,235,255,0.95); background: rgba(100,130,220,0.16); border-color: rgba(140,175,255,0.38); }
+.p-view-tab.empty { color: rgba(255,255,255,0.18); cursor: default; }
+.p-placeholder { font-size: 11px; color: rgba(140,160,210,0.36); font-style: italic; padding: 6px 0; }
+.p-placeholder::after { content: '尚待积累记录'; }
+.p-facts, .p-status, .p-judgment { white-space: pre-wrap; line-height: 1.7; }
+
 /* 跨星系桥链接 */
 .p-bridges { margin: 8px 0 4px; }
 .p-bridges-label { font-size: 9px; color: rgba(110, 130, 180, 0.38); letter-spacing: .08em; text-transform: uppercase; margin-bottom: 5px; }
@@ -523,5 +537,281 @@ canvas { position: absolute; top: 0; left: 0; pointer-events: none; }
 @keyframes sdFadeIn {
     from { opacity: 0; transform: translateY(6px); }
     to { opacity: 1; transform: translateY(0); }
+}
+
+/* ═══════════════════════════════════════════════════════════
+   统一观测底座（桌面静谧胶囊栏 + 单浮层展开 / 窄屏全屏抽屉）
+   ═══════════════════════════════════════════════════════════ */
+#obs-dock {
+    position: fixed; left: 20px; bottom: 20px; z-index: 30;
+    display: flex; flex-direction: column-reverse; align-items: flex-start; gap: 10px;
+    pointer-events: none;
+}
+#obs-dock-bar, #obs-launcher { display: none; }
+#obs-desktop-tabs {
+    pointer-events: auto;
+    display: inline-flex; align-items: center; gap: 4px; padding: 4px;
+    background: rgba(5, 9, 26, 0.72);
+    -webkit-backdrop-filter: blur(22px); backdrop-filter: blur(22px);
+    border: 1px solid rgba(130, 155, 240, 0.16);
+    border-radius: 999px;
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+}
+.obs-tab {
+    background: transparent; border: 1px solid transparent; border-radius: 999px;
+    padding: 5px 12px; font-family: inherit; font-size: 10.5px; letter-spacing: .04em;
+    color: rgba(180, 198, 240, 0.62); cursor: pointer;
+    display: inline-flex; align-items: center; gap: 5px; transition: all .2s ease;
+}
+.obs-tab:hover { color: rgba(225, 236, 255, 0.9); background: rgba(255, 255, 255, 0.04); }
+.obs-tab.active {
+    color: rgba(255, 224, 158, 0.95);
+    background: rgba(255, 213, 128, 0.10);
+    border-color: rgba(255, 213, 128, 0.30);
+}
+.obs-tab-count {
+    font-size: 9px; padding: 0 5px; border-radius: 99px;
+    background: rgba(255, 255, 255, 0.06); color: rgba(185, 200, 235, 0.65);
+}
+
+#obs-dock > #archlog,
+#obs-dock > #model-panel,
+#obs-dock > #intuition-panel,
+#obs-dock > #possessions-panel {
+    position: static !important; left: auto; bottom: auto !important;
+    width: 344px; max-width: calc(100vw - 40px);
+    background: rgba(5, 9, 28, 0.84);
+    -webkit-backdrop-filter: blur(26px); backdrop-filter: blur(26px);
+    border: 1px solid rgba(130, 155, 240, 0.18);
+    border-radius: 14px; overflow: hidden;
+    box-shadow: 0 18px 46px rgba(0, 0, 0, 0.48);
+    pointer-events: auto;
+}
+#obs-dock > #archlog.collapsed,
+#obs-dock > #model-panel.collapsed,
+#obs-dock > #intuition-panel.collapsed,
+#obs-dock > #possessions-panel.collapsed {
+    display: none;
+}
+#obs-dock > #archlog.expanded,
+#obs-dock > #model-panel.expanded,
+#obs-dock > #intuition-panel.expanded,
+#obs-dock > #possessions-panel.expanded {
+    display: flex; flex-direction: column;
+    height: auto; max-height: min(56vh, 430px); opacity: 1;
+}
+#obs-dock > #archlog.expanded #arch-body,
+#obs-dock > #model-panel.expanded #mp-body,
+#obs-dock > #intuition-panel.expanded #intu-body,
+#obs-dock > #possessions-panel.expanded #poss-body {
+    height: auto; max-height: calc(min(56vh, 430px) - 44px);
+    overflow-y: auto; padding: 10px 14px 12px; scrollbar-width: none;
+}
+#intuition-panel #intu-header, #possessions-panel #poss-header {
+    display: flex; align-items: center; gap: 8px; padding: 10px 14px; cursor: pointer;
+    border-bottom: 1px solid rgba(130, 155, 240, 0.09);
+}
+.intu-dot { width: 6px; height: 6px; border-radius: 50%; background: #ffb366; box-shadow: 0 0 8px #ffb36688; }
+.poss-dot { width: 6px; height: 6px; border-radius: 50%; background: #7ee7c4; box-shadow: 0 0 8px #7ee7c488; }
+.intu-title, .poss-title { font-size: 10.5px; letter-spacing: .08em; color: rgba(215, 226, 252, 0.78); }
+.intu-sub, .poss-sub { font-size: 9px; color: rgba(145, 165, 210, 0.42); margin-right: auto; }
+.intu-count, .poss-count { font-size: 9px; color: rgba(190, 208, 245, 0.55); background: rgba(255,255,255,0.05); padding: 1px 6px; border-radius: 99px; }
+.intu-chevron, .poss-chevron { font-size: 9px; color: rgba(140, 160, 210, 0.45); transform: rotate(180deg); }
+
+.intu-group-label {
+    font-size: 9.5px; letter-spacing: .08em; color: rgba(255, 200, 140, 0.58);
+    margin: 6px 0 6px; text-transform: uppercase;
+}
+.intu-entry {
+    padding: 8px 10px; margin-bottom: 6px; border-radius: 8px;
+    background: rgba(255, 190, 120, 0.045); border: 1px solid rgba(255, 190, 120, 0.11);
+}
+.intu-content { font-size: 11px; color: rgba(226, 214, 198, 0.85); line-height: 1.55; }
+.intu-meta { display: flex; align-items: center; gap: 6px; margin-top: 5px; font-size: 9px; color: rgba(195, 165, 130, 0.55); }
+.intu-track { flex: 1; height: 2px; background: rgba(255,255,255,0.06); border-radius: 2px; overflow: hidden; }
+.intu-fill { height: 100%; background: linear-gradient(90deg, rgba(255,190,120,0.4), rgba(255,213,128,0.85)); }
+
+.poss-card {
+    padding: 9px 11px; margin-bottom: 6px; border-radius: 9px;
+    background: rgba(126, 231, 196, 0.04); border: 1px solid rgba(126, 231, 196, 0.12);
+}
+.poss-card-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 4px; }
+.poss-label { font-size: 11.5px; font-weight: 500; color: rgba(225, 245, 238, 0.9); }
+.poss-badge { font-size: 9px; padding: 1px 6px; border-radius: 99px; background: rgba(126,231,196,0.12); color: rgba(145, 240, 205, 0.85); }
+.poss-summary { font-size: 10.5px; color: rgba(185, 208, 220, 0.72); line-height: 1.5; }
+.poss-date { font-size: 9px; color: rgba(135, 160, 180, 0.45); margin-top: 4px; }
+.poss-retired-fold { margin-top: 10px; font-size: 10px; color: rgba(160, 175, 205, 0.55); }
+.poss-retired-fold summary { cursor: pointer; padding: 4px 2px; }
+.poss-retired-row { padding: 6px 8px; margin-top: 4px; border-radius: 7px; background: rgba(255,255,255,0.025); font-size: 10px; color: rgba(170,185,215,0.58); }
+
+/* ── 星座详情内「✦ 星环藏品」摘要卡片 ── */
+.p-collection-card {
+    margin: 10px 0 12px; padding: 10px 12px; border-radius: 10px;
+    background: linear-gradient(135deg, rgba(255, 213, 128, 0.07), rgba(100, 130, 220, 0.05));
+    border: 1px solid rgba(255, 213, 128, 0.24);
+}
+.pcc-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+.pcc-title { font-size: 11.5px; color: rgba(255, 224, 158, 0.94); font-weight: 500; letter-spacing: .03em; }
+.pcc-cov { font-size: 9px; padding: 1px 7px; border-radius: 99px; background: rgba(255, 213, 128, 0.12); color: rgba(255, 220, 150, 0.85); }
+.pcc-stats { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; font-size: 10px; color: rgba(205, 218, 245, 0.72); }
+.pcc-btn {
+    width: 100%; background: rgba(255, 213, 128, 0.10); border: 1px solid rgba(255, 213, 128, 0.28);
+    border-radius: 7px; padding: 6px 10px; font-family: inherit; font-size: 10.5px;
+    color: rgba(255, 228, 170, 0.92); cursor: pointer; transition: all .2s; letter-spacing: .04em;
+}
+.pcc-btn:hover { background: rgba(255, 213, 128, 0.18); border-color: rgba(255, 213, 128, 0.5); }
+
+/* ── 星环藏品 Vault Overlay ── */
+#vault-overlay {
+    position: fixed; inset: 0; z-index: 65;
+    background: rgba(2, 4, 14, 0.68);
+    -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px);
+    display: flex; align-items: center; justify-content: center;
+    opacity: 0; pointer-events: none; transition: opacity .24s ease;
+}
+#vault-overlay.show { opacity: 1; pointer-events: all; }
+#vault-lens {
+    width: min(820px, 94vw); max-height: 86vh;
+    background: rgba(6, 10, 28, 0.94);
+    -webkit-backdrop-filter: blur(28px); backdrop-filter: blur(28px);
+    border: 1px solid rgba(255, 213, 128, 0.22); border-radius: 18px;
+    display: flex; flex-direction: column; overflow: hidden;
+    box-shadow: 0 28px 80px rgba(0, 0, 0, 0.65);
+}
+#vault-header {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 16px 20px 12px; border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+}
+.vh-main { display: flex; align-items: center; gap: 12px; }
+.vh-crest { font-size: 18px; color: #ffd580; text-shadow: 0 0 12px rgba(255,213,128,0.5); }
+#vault-title { font-size: 15px; font-weight: 500; color: rgba(242, 245, 255, 0.95); letter-spacing: .03em; }
+#vault-sub { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 5px; }
+.vault-badge {
+    font-size: 9.5px; padding: 1px 8px; border-radius: 99px;
+    background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.09);
+    color: rgba(190, 206, 240, 0.78);
+}
+.vault-badge.cov-complete { border-color: rgba(126,231,196,0.3); color: rgba(140,235,205,0.88); }
+.vault-badge.scale { border-color: rgba(255,213,128,0.28); color: rgba(255,220,150,0.88); }
+.vh-actions { display: flex; align-items: center; gap: 8px; }
+.vault-mode-btn {
+    background: rgba(255, 213, 128, 0.08); border: 1px solid rgba(255, 213, 128, 0.25);
+    color: rgba(255, 224, 158, 0.9); border-radius: 99px; padding: 5px 12px;
+    font-family: inherit; font-size: 11px; cursor: pointer; transition: all .2s;
+}
+.vault-mode-btn:hover { background: rgba(255, 213, 128, 0.16); }
+#vault-close {
+    background: none; border: none; color: rgba(160, 180, 220, 0.45);
+    font-size: 16px; cursor: pointer; padding: 4px 8px;
+}
+#vault-close:hover { color: rgba(225, 236, 255, 0.9); }
+
+#vault-filters {
+    display: flex; flex-wrap: wrap; gap: 6px; padding: 10px 20px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+}
+.vault-filter-pill {
+    display: inline-flex; align-items: center; gap: 5px;
+    background: rgba(255, 255, 255, 0.03); border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 99px; padding: 4px 10px; font-family: inherit; font-size: 10.5px;
+    color: rgba(180, 196, 235, 0.68); cursor: pointer; transition: all .18s;
+}
+.vault-filter-pill.active {
+    background: rgba(255, 213, 128, 0.12); border-color: rgba(255, 213, 128, 0.35);
+    color: rgba(255, 226, 165, 0.95);
+}
+.vfp-count { font-size: 9.5px; opacity: 0.72; }
+
+#vault-body { flex: 1; overflow-y: auto; padding: 16px 20px 22px; scrollbar-width: thin; }
+.vault-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 10px; }
+.vault-card {
+    background: rgba(255, 255, 255, 0.028); border: 1px solid rgba(130, 155, 240, 0.12);
+    border-radius: 12px; padding: 11px 13px; cursor: pointer; transition: border-color .2s, background .2s;
+}
+.vault-card:hover { background: rgba(255, 255, 255, 0.048); border-color: rgba(255, 213, 128, 0.28); }
+.vc-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+.vc-title { font-size: 12.5px; font-weight: 500; color: rgba(235, 240, 255, 0.94); line-height: 1.4; }
+.vc-qty { font-size: 10.5px; color: rgba(255, 213, 128, 0.78); margin-left: 4px; }
+.vc-state {
+    font-size: 9.5px; padding: 2px 7px; border-radius: 99px; white-space: nowrap; flex-shrink: 0;
+    border: 1px solid rgba(255,255,255,0.1);
+}
+.vc-state.owned { color: #ffd580; background: rgba(255, 213, 128, 0.10); border-color: rgba(255, 213, 128, 0.28); }
+.vc-state.in_transit { color: #89c4ff; background: rgba(137, 196, 255, 0.10); border-color: rgba(137, 196, 255, 0.26); }
+.vc-state.ordered { color: #7ee7c4; background: rgba(126, 231, 196, 0.10); border-color: rgba(126, 231, 196, 0.24); }
+.vc-state.considering { color: #c4a3f5; background: rgba(196, 163, 245, 0.10); border-color: rgba(196, 163, 245, 0.24); }
+.vc-sub { font-size: 10.5px; color: rgba(165, 185, 225, 0.62); margin-top: 4px; }
+.vc-note { font-size: 10.5px; color: rgba(200, 210, 235, 0.72); margin-top: 5px; line-height: 1.5; }
+.vc-foot { display: flex; justify-content: space-between; align-items: center; margin-top: 8px; font-size: 9.5px; color: rgba(130, 150, 195, 0.48); }
+.vc-hist-toggle { color: rgba(255, 213, 128, 0.65); }
+.vc-drawer { display: none; margin-top: 9px; padding-top: 9px; border-top: 1px dashed rgba(255, 255, 255, 0.08); }
+.vault-card.open .vc-drawer { display: block; }
+.vc-timeline { display: flex; flex-direction: column; gap: 4px; margin-bottom: 6px; }
+.vc-ev { display: flex; justify-content: space-between; font-size: 10px; color: rgba(185, 200, 235, 0.72); }
+.vc-ev-date { color: rgba(130, 150, 190, 0.5); }
+.vc-frags { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 4px; }
+.vc-frag-btn {
+    background: rgba(130, 160, 240, 0.10); border: 1px solid rgba(130, 160, 240, 0.22);
+    border-radius: 6px; padding: 2px 7px; font-family: inherit; font-size: 9.5px;
+    color: rgba(190, 210, 255, 0.85); cursor: pointer;
+}
+.vc-frag-btn:hover { border-color: rgba(255, 213, 128, 0.45); color: #ffd580; }
+.vault-removed-fold { margin-top: 14px; font-size: 10.5px; color: rgba(155, 170, 205, 0.58); }
+.vault-removed-fold summary { cursor: pointer; padding: 4px 0; }
+.vault-removed-list { display: flex; flex-direction: column; gap: 5px; margin-top: 6px; }
+.vault-removed-row { display: flex; justify-content: space-between; padding: 6px 10px; border-radius: 8px; background: rgba(255,255,255,0.02); }
+.vault-empty { text-align: center; padding: 42px 20px; font-size: 12px; color: rgba(165, 185, 225, 0.45); }
+
+/* ── 轨道星盘视图 ── */
+.vault-orbit-wrap { display: flex; flex-direction: column; align-items: center; gap: 12px; }
+.vault-orbit-svg { width: 100%; max-width: 520px; height: auto; }
+.vo-core-label { fill: rgba(255, 224, 158, 0.88); font-size: 10px; letter-spacing: .04em; }
+.vo-node { cursor: pointer; }
+.vo-node-label { fill: rgba(205, 220, 250, 0.72); font-size: 8.5px; }
+.vo-node.selected .vo-node-label { fill: #ffd580; font-weight: 500; }
+.vault-orbit-inspector {
+    width: 100%; max-width: 520px; padding: 11px 14px; border-radius: 12px;
+    background: rgba(255, 255, 255, 0.03); border: 1px solid rgba(255, 213, 128, 0.20);
+}
+.voi-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.voi-title { font-size: 13px; font-weight: 500; color: rgba(235, 240, 255, 0.94); }
+.voi-sub { font-size: 10.5px; color: rgba(165, 185, 225, 0.65); margin-top: 4px; }
+.voi-meta { display: flex; gap: 10px; font-size: 9.5px; color: rgba(140, 160, 200, 0.52); margin-top: 6px; }
+
+@media (max-width: 720px) {
+    #obs-desktop-tabs { display: none; }
+    #obs-dock {
+        display: none; position: fixed; inset: 0; z-index: 35;
+        background: rgba(2, 4, 14, 0.82);
+        -webkit-backdrop-filter: blur(14px); backdrop-filter: blur(14px);
+        padding: 10px 10px 72px; overflow-y: auto;
+    }
+    #obs-dock.open { display: block; }
+    #obs-dock-bar { display: flex; align-items: center; padding: 2px 4px 10px; }
+    .od-title { font-size: 10px; letter-spacing: .12em; color: rgba(160, 178, 255, 0.6); flex: 1; }
+    #obs-dock-close { background: none; border: none; color: rgba(160,180,225,0.6); font-size: 16px; cursor: pointer; }
+    #obs-dock > #archlog,
+    #obs-dock > #model-panel,
+    #obs-dock > #intuition-panel,
+    #obs-dock > #possessions-panel {
+        display: block !important; width: auto !important; max-width: none !important;
+        margin: 0 0 8px !important; opacity: 1 !important;
+    }
+    #obs-dock > #archlog.collapsed,
+    #obs-dock > #model-panel.collapsed,
+    #obs-dock > #intuition-panel.collapsed,
+    #obs-dock > #possessions-panel.collapsed { height: 40px; }
+    #obs-dock > #archlog.collapsed #arch-body,
+    #obs-dock > #model-panel.collapsed #mp-body,
+    #obs-dock > #intuition-panel.collapsed #intu-body,
+    #obs-dock > #possessions-panel.collapsed #poss-body { display: none; }
+    #obs-launcher {
+        display: block; position: fixed; left: 10px; right: 10px; bottom: 10px; z-index: 36;
+        padding: 10px 0; border-radius: 12px;
+        background: rgba(4, 7, 22, 0.85); border: 1px solid rgba(120, 145, 240, 0.2);
+        color: rgba(185, 204, 248, 0.82); font-family: inherit; font-size: 12px; cursor: pointer;
+    }
+    body.obs-open #obs-launcher { display: none; }
+    #hint { display: none; }
 }
 

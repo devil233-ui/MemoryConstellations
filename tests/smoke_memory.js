@@ -110,14 +110,24 @@ async function main() {
     // ── 4. User Model ──
     console.log('\n── 4. User Model ──');
     test('processModelDecay 不抛异常', () => {
+        const { getConfig } = require('../services/memoryConfig');
         const { processModelDecay } = require('../services/cognitiveModel');
         const r = processModelDecay();
-        if (!r || typeof r.resolved !== 'number') throw new Error('返回异常');
+        if (getConfig()?.pipeline?.mode === 'modern') {
+            if (!r?.skipped || r?.reason !== 'modern_memory_protocol') throw new Error('modern 模式下 legacy cognitiveModel 应 fail-closed');
+        } else if (!r || typeof r.resolved !== 'number') {
+            throw new Error('返回异常');
+        }
     });
     test('resolveExpiredStates 不抛异常', () => {
+        const { getConfig } = require('../services/memoryConfig');
         const { resolveExpiredStates } = require('../services/cognitiveModel');
         const r = resolveExpiredStates();
-        if (typeof r !== 'number') throw new Error('返回异常');
+        if (getConfig()?.pipeline?.mode === 'modern') {
+            if (!r?.skipped || r?.reason !== 'modern_memory_protocol') throw new Error('modern 模式下 legacy cognitiveModel 应 fail-closed');
+        } else if (typeof r !== 'number') {
+            throw new Error('返回异常');
+        }
     });
 
     // ── 5. 配置 ──

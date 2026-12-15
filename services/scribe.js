@@ -21,6 +21,47 @@ const { normalizeEmotionalWeight } = require('../utils/emotionalWeight');
 const { spawn } = require('child_process');
 const path = require('path');
 
+function normalizeTitleKey(text) {
+    return String(text || '').normalize('NFKC').toLowerCase()
+        .replace(/[^\p{Script=Han}a-z0-9]/gu, '');
+}
+
+function titleMatchesViaAbbrev(normTitle, normSource) {
+    if (!normTitle || !normSource || normTitle.length < 2) return false;
+    return normSource.includes(normTitle);
+}
+
+function stripFabricatedTitles(content, sourceText, { entityGroups = [] } = {}) {
+    if (typeof content !== 'string' || !content.includes('《')) return { content, strippedTitles: [], brokenSyntax: false };
+    const normSource = normalizeTitleKey(sourceText);
+    const strippedTitles = [];
+    const cleaned = content.replace(/《([^》]{1,50})》(中的|里的|中|里)?/g, (m, title) => {
+        if (sourceText && sourceText.includes(title)) return m;
+        const normTitle = normalizeTitleKey(title);
+        if (normTitle && normSource.includes(normTitle)) return m;
+        if (normTitle && entityGroups.some(group => group.includes(normTitle) && group.some(alias => normSource.includes(alias)))) return m;
+        if (titleMatchesViaAbbrev(normTitle, normSource)) return m;
+        strippedTitles.push(title);
+        return '';
+    });
+    const brokenSyntax = strippedTitles.length > 0 && /(?:^|[，。；：\s]|觉得|喜欢|看|玩|听)的[\p{Script=Han}a-zA-Z]|(?:觉得|喜欢|看|玩|听|聊|买)(?:了|过)?[，。；]/u.test(cleaned);
+    return { content: cleaned, strippedTitles, brokenSyntax };
+}
+
+const PAIRED_DELIMITERS = Object.freeze([['《', '》'], ['「', '」'], ['【', '】'], ['（', '）'], ['“', '”']]);
+const TRUNCATED_TAIL_RE = /(?:[，、；：（《「【“]|(?:而且|并且|以及|或者|因为|所以|虽然|如果|即使|哪怕|但是|然而|甚至|并表示|并认为|也会|还不|也不|并不))$/u;
+
+function truncatedContentContextReason(content) {
+    const text = String(content || '').trim();
+    if (!text) return null;
+    for (const [openChar, closeChar] of PAIRED_DELIMITERS) {
+        if ((text.split(openChar).length - 1) > (text.split(closeChar).length - 1)) {
+            return 'content_unclosed_delimiter';
+        }
+    }
+    return TRUNCATED_TAIL_RE.test(text) ? 'content_truncated_tail' : null;
+}
+
 // 将新写入的 fragments 自动索引到 ChromaDB
 function indexNewFragments(fragmentIds) {
     return new Promise((resolve, reject) => {
@@ -197,6 +238,8 @@ ${AI.name}的发言只提取以下两类，其余全部忽略：
 你在记，不是在总结规律。一条只记一个具体信息。${USER.name}今天很累不代表其最近状态不好。某天点了个汉堡不代表偏好汉堡。规律是后面 Consolidator 的活，不是你的活。
 - **不要为了产出而产出**：工具调用、纯寒暄、无情绪冲击的无名路人、日常极度琐碎的信息（换了个通勤方式、随口说戴个口罩）请直接过滤。
 - **当场控制指令默认不入库**：只控制当前交互模式、场景、旁白、输出风格或格式、设备、计时器或即时流程的指令，除非原话明确把它声明为跨场次长期有效的偏好或边界，否则直接跳过。同一表达若另有可独立长期保存的情绪、关系理解、承诺或边界，只提取那部分长期语义，不把控制动作包装成 event。
+- **头脑风暴与方案收敛**：同一轮或连续消息里反复讨论、试错或被明确推翻的中间想法（头脑风暴草稿）不要逐条写入，只提取最终拍板收敛的方案或确定决定。
+- **瞬间新闻与一次性妆造/穿搭感叹跳过**：转述当天新闻热搜、时事评论或一次性夸赞妆容/穿搭但无长期身份/审美规律意义的即兴感叹，默认跳过不入库。
 - **亲密互动不按模板凑事件**：不能仅因互动结束、退出场景或停止旁白就另建一条 event；没有新增长期边界、关系理解、承诺或情绪意义时返回空。
 - **与已有记忆比对**：上面「已有记忆」栏列出了数据库里最相关的记录。一旦发现你想写的其实已经在那里面了（同一话题+同一结论），直接跳过。新旧比对是你在这个阶段的责任。
 - **但绝不能保守漏看**：必须敏锐捕捉 ${USER.name} 主动发起的任何**新话题、新兴趣、新决定、新媒体消费、以及对剧情/事件的强烈情绪反应**。不要因为部分对话夹杂在闲聊中就整段忽略。
@@ -808,6 +851,11 @@ async function runScribe(messages, since) {
         for (let i = 0; i < result.entries.length; i++) {
             if (skipIndices.has(i)) continue;
             const entry = result.entries[i];
+            if (!entry || typeof entry.content !== 'string' || !entry.content.trim()) continue;
+            if (truncatedContentContextReason(entry.content)) continue;
+            const titleCheck = stripFabricatedTitles(entry.content, fullText);
+            if (titleCheck.brokenSyntax) continue;
+            entry.content = titleCheck.content;
 
             // ── Entity handling: support both legacy "entity" (string) and new "entities" (array) ──
             let entityList = [];
@@ -945,6 +993,17 @@ async function runScribe(messages, since) {
         console.error(`[Scribe] ⚠️ 最后一条消息时间戳无效，使用当前时间兜底: ${safeUntil} (原值: ${JSON.stringify(messages[messages.length - 1]?.timestamp)})`);
     }
 
+    if (Array.isArray(result.projections) && result.projections.length > 0) {
+        try {
+            const continuity = require('./memoryContinuity');
+            if (typeof continuity.applyScribeProjections === 'function') {
+                continuity.applyScribeProjections(db, result.projections, { sourceMsgIds: JSON.parse(sourceMsgIds || '[]') });
+            }
+        } catch (e) {
+            console.error('[Scribe] 连续性投影应用失败（非致命）:', e.message);
+        }
+    }
+
     db.prepare(`
         INSERT INTO scribe_runs (processed_until, messages_processed, fragments_written, status)
         VALUES (?, ?, ?, 'done')
@@ -963,4 +1022,4 @@ async function runScribe(messages, since) {
     }
 }
 
-module.exports = { checkAndRunScribe, indexNewFragments };
+module.exports = { checkAndRunScribe, indexNewFragments, stripFabricatedTitles, truncatedContentContextReason };

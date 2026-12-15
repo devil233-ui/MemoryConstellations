@@ -71,7 +71,7 @@ function apply(db, proposed, { priority = protocol.BACKFILL_JOB_PRIORITY } = {})
     case 'review_node': return nodeReview.commit(db, { ...action, priority });
     case 'resolve_identity': return identity.resolveIdentity(db, action);
     case 'admit_constellation': return constellation.admit(db, action);
-    case 'publish_episode': return episodes.publish(db, action.candidateId, action.draft,
+    case 'publish_episode': return require('./memoryEventOrganization').appendOrMerge(db, action.candidateId, action.draft,
         { producer: action.producer, reviewer: action.reviewer, priority });
     case 'publish_profile_field': return profileFields.publish(db, action.entityId, action.field, action.draft,
         { producer: action.producer, modelRole: action.modelRole, personaHash: action.personaHash, priority });

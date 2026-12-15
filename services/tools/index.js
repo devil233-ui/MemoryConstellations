@@ -4,6 +4,7 @@
 const tools = [
   ...require('./memoryTools'),
   require('./manageUserState'),
+  ...require('./collectionTools'),
 ];
 
 function isEnabled(v) {

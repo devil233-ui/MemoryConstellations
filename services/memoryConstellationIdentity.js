@@ -182,5 +182,11 @@ function resolveIdentity(db, decision) {
     })();
 }
 
+function workReferenceSeedReady(claims = []) {
+    const clean = Array.isArray(claims) ? claims : [];
+    const days = new Set(clean.flatMap(c => (c.sources || []).map(s => String(s.source_time || '').slice(0, 10))).filter(Boolean));
+    return clean.length >= 2 && days.size >= 2;
+}
+
 module.exports = { SCHEMA, CATEGORIES, normalize, createCandidate, snapshot, supportedName,
-    findExistingEntity, resolveIdentity };
+    findExistingEntity, resolveIdentity, workReferenceSeedReady };

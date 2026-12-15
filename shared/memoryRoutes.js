@@ -21,6 +21,10 @@
         unlinkFragment: `${BASE}/unlink-fragment`,
         trace: fragmentId => `${BASE}/trace/${segment(fragmentId)}`,
         tracePattern: `${BASE}/trace/:fragmentId`,
+        possessions: `${BASE}/possessions`,
+        collections: `${BASE}/collections`,
+        collection: id => `${BASE}/collections/${segment(id)}`,
+        collectionPattern: `${BASE}/collections/:id`,
         mergeProposal: proposalId => `${BASE}/merge-proposal/${segment(proposalId)}`,
         mergeProposalPattern: `${BASE}/merge-proposal/:id`,
     };

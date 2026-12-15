@@ -3,10 +3,11 @@
 // 详情面板、面包屑、观星手记、User 认知模型、tooltip
 // ========================================
 
-import { universe, conById, decideMergeProposal } from './data.js';
+import { universe, conById } from './data.js';
 import { view, breadcrumb, gotoConstellation } from './state.js';
 import { bridgesOfCon } from './layout.js';
 import { MEMORY_API } from './api.js';
+import { openVault } from './vault.js';
 
 const TOKEN = () => localStorage.getItem('token');
 const authHeaders = () => {
@@ -54,6 +55,8 @@ function panelBase(color) {
     $('p-accent').style.cssText = `background:${color};box-shadow:0 0 7px ${color}`;
     $('p-tags').innerHTML = '';
     $('p-meta').innerHTML = '';
+    $('p-view-tabs')?.remove();
+    $('p-collection-card')?.remove();
     p.classList.add('visible');
     return p;
 }
@@ -132,38 +135,76 @@ export function showStarPanel(star, viewConId) {
 }
 
 // 星座（实体）详情
-let _conPanelMode = 'facts'; // 'facts' | 'judgment'
+let _conPanelMode = 'facts'; // 'facts' | 'status' | 'judgment'
+const _hasContent = s => !!(s && String(s).trim());
 
 export function showConPanel(con) {
     panelBase(con.color);
     $('p-cat').textContent = (con.galaxyLabel || '') + '星系';
     $('p-title').textContent = con.label;
 
-    // Determine which content to show
-    const hasFacts = con.facts && con.facts.trim().length > 0;
-    const hasJudgment = con.judgment && con.judgment.trim().length > 0;
-    const hasBoth = hasFacts && hasJudgment;
-
-    // Default to facts if available, otherwise judgment, otherwise overview
-    _conPanelMode = hasFacts ? 'facts' : (hasJudgment ? 'judgment' : 'facts');
+    const available = [];
+    if (_hasContent(con.facts)) available.push('facts');
+    if (_hasContent(con.currentStatus)) available.push('status');
+    if (_hasContent(con.judgment)) available.push('judgment');
+    _conPanelMode = available.length ? available[0] : 'facts';
     _renderConBody(con);
 
-    // Toggle button
-    if (hasBoth) {
-        const existingBtn = document.getElementById('p-toggle-mode');
-        if (existingBtn) existingBtn.remove();
+    const tabBar = document.createElement('div');
+    tabBar.id = 'p-view-tabs';
+    tabBar.className = 'p-view-tabs';
+    const tabs = [
+        { mode: 'facts', label: '事实', hint: '客观身份与背景' },
+        { mode: 'status', label: '近况', hint: '最新客观动态' },
+        { mode: 'judgment', label: '私语', hint: 'AI的主观视角' },
+    ];
+    tabs.forEach(t => {
         const btn = document.createElement('button');
-        btn.id = 'p-toggle-mode';
-        btn.className = 'p-toggle-btn';
-        btn.title = '切换事实/私语';
-        btn.textContent = '◆ 私语';
+        btn.className = 'p-view-tab';
+        btn.dataset.mode = t.mode;
+        btn.title = t.hint;
+        btn.textContent = t.label;
+        if (t.mode === _conPanelMode) btn.classList.add('active');
+        if (!available.includes(t.mode)) btn.classList.add('empty');
         btn.addEventListener('click', function(e) {
             e.stopPropagation();
-            _conPanelMode = _conPanelMode === 'facts' ? 'judgment' : 'facts';
-            btn.textContent = _conPanelMode === 'facts' ? '◆ 私语' : '◇ 事实';
+            _conPanelMode = t.mode;
+            tabBar.querySelectorAll('.p-view-tab').forEach(b => b.classList.remove('active'));
+            btn.classList.add('active');
             _renderConBody(con);
         });
-        $('p-title').appendChild(btn);
+        tabBar.appendChild(btn);
+    });
+    const pTitle = $('p-title');
+    pTitle.parentNode.insertBefore(tabBar, $('p-tags'));
+
+    if (con.collection) {
+        const col = con.collection;
+        const c = col.counts || {};
+        const covLabel = col.coverage_state === 'complete' ? '完整目录'
+            : col.coverage_state === 'partial' ? '部分收录' : '持续补充中';
+        const stats = [
+            c.owned ? `已入藏 ${c.owned}` : '',
+            c.in_transit ? `归途中 ${c.in_transit}` : '',
+            c.ordered ? `已定 ${c.ordered}` : '',
+            c.considering ? `观望 ${c.considering}` : '',
+        ].filter(Boolean);
+        const card = document.createElement('div');
+        card.id = 'p-collection-card';
+        card.className = 'p-collection-card';
+        card.innerHTML = `
+            <div class="pcc-head">
+                <span class="pcc-title">✦ 星环藏品 · ${esc(col.name || con.label)}</span>
+                <span class="pcc-cov">${esc(covLabel)}${col.reported_scale ? ` · ${esc(col.reported_scale)}` : ''}</span>
+            </div>
+            <div class="pcc-stats">${stats.length ? stats.map(s => `<span>${esc(s)}</span>`).join('') : `<span>共 ${col.active_count || 0} 项在册</span>`}</div>
+            <button type="button" class="pcc-btn">展开星环星表 →</button>
+        `;
+        card.querySelector('.pcc-btn')?.addEventListener('click', e => {
+            e.stopPropagation();
+            openVault(con);
+        });
+        $('p-meta').appendChild(card);
     }
 
     if (con.category) {
@@ -315,32 +356,33 @@ function _bridgeLatestStatus(con) {
 }
 
 function _renderConBody(con) {
-    // 近况（current_status） — 放在 body 最前面
-    // ⚠️ 取 camelCase 的 currentStatus：后端 /api/memory/universe 映射出来的是这个名。
-    // 以前这里读下划线写法，永远 undefined，近况那一行从来没渲染过。
-    let bodyHtml = '';
-    if (con.currentStatus) {
-        bodyHtml += '<div class="p-cs">' + con.currentStatus + '</div>';
-    }
     let mainText = '';
+    let cssClass = '';
+    let placeholder = false;
+
     if (_conPanelMode === 'facts') {
         mainText = con.facts || '';
+        cssClass = 'p-facts';
+    } else if (_conPanelMode === 'status') {
+        const raw = con.currentStatus || '';
+        const lines = raw.replace(/\r/g, '').split('\n').filter(l => l.trim());
+        mainText = lines.slice(0, 3).join('\n');
+        cssClass = 'p-status';
     } else if (_conPanelMode === 'judgment') {
         mainText = con.judgment || '';
+        cssClass = 'p-judgment';
     } else {
         mainText = con.facts || '';
     }
-    $('p-body').innerHTML = bodyHtml + mainText;
-    // Talking points
-    let tps = [];
-    try { tps = typeof con.talking_points === 'string' ? JSON.parse(con.talking_points) : (con.talking_points || []); } catch(_) {}
-    if (tps.length > 0) {
-        const tpDiv = document.createElement('div');
-        tpDiv.className = 'p-tps';
-        tpDiv.innerHTML = '<div class="p-tps-label">可聊</div>' +
-            tps.map(function(tp) { return '<div class="p-tp-item">' + (tp.content || '') + '</div>'; }).join('');
-        $('p-body').appendChild(tpDiv);
+
+    if (!_hasContent(mainText)) {
+        placeholder = true;
+        mainText = '';
     }
+    const body = document.createElement('div');
+    body.className = cssClass + (placeholder ? ' p-placeholder' : '');
+    body.textContent = mainText;
+    $('p-body').replaceChildren(body);
 }
 
 // 双星核心档案（颜色从API读取）
@@ -400,15 +442,20 @@ export function renderModelPanel() {
     universe.userModel.forEach(e => counts[e.type] = (counts[e.type] || 0) + 1);
     const patCount = (universe.patterns || []).filter(p => p.status === 'active').length;
     counts['pattern'] = patCount;
-    $('mp-body').innerHTML = MODEL_LAYERS.map(l => `
-      <div class="mp-layer" data-type="${l.type}">
-        <div class="mp-dot-s ${l.cls}"></div>
-        <span class="mp-label">${l.label}</span>
-        <span class="mp-count">${counts[l.type] || 0}</span>
-      </div>`).join('');
-    document.querySelectorAll('.mp-layer').forEach(el => {
-        el.addEventListener('click', e => { e.stopPropagation(); showModelDetail(el.dataset.type); });
-    });
+    const body = $('mp-body');
+    if (body) {
+        body.innerHTML = MODEL_LAYERS.map(l => `
+          <div class="mp-layer" data-type="${l.type}">
+            <div class="mp-dot-s ${l.cls}"></div>
+            <span class="mp-label">${l.label}</span>
+            <span class="mp-count">${counts[l.type] || 0}</span>
+          </div>`).join('');
+        document.querySelectorAll('.mp-layer').forEach(el => {
+            el.addEventListener('click', e => { e.stopPropagation(); showModelDetail(el.dataset.type); });
+        });
+    }
+    const tabCnt = $('tab-cnt-model');
+    if (tabCnt) tabCnt.textContent = counts['current_state'] || 0;
 }
 
 // Add pattern dot class CSS
@@ -437,8 +484,8 @@ function showModelDetail(filterType) {
                     extra = `<span class="md-ttl">${remainText}</span>`;
                 }
             }
-            if (e.created_by === 'chat_companion') extra += '<span class="md-source">🖊️ AI</span>';
-            else if (e.created_by === 'deep_cycle') extra += '<span class="md-source">🌙 深循环</span>';
+            if (e.created_by === 'chat_companion') extra += '<span class="md-source">◈ 对话</span>';
+            else if (e.created_by === 'deep_cycle') extra += '<span class="md-source">☾ 深循环</span>';
             html += `<div class="md-row"><span class="mdot mp-dot-s state"></span><span style="flex:1">${esc(e.content)}</span>${extra}</div>`;
         });
         html += '</div>';
@@ -470,128 +517,96 @@ function showModelDetail(filterType) {
 }
 export function closeModelDetail() { $('model-detail').classList.remove('show'); }
 
-// ── v5.2: Patterns (日积月累的行为观察) ──
-export function renderPatterns() {
-    const box = $('patterns-box');
-    const body = $('pat-body');
-    const patterns = universe.patterns || [];
-    if (!patterns.length) { box.style.display = 'none'; return; }
-    box.style.display = 'block';
-    $('pat-count').textContent = patterns.length + ' 个模式';
-    body.innerHTML = patterns.slice(0, 5).map(p => {
-        const conf = Math.round((p.confidence || 0) * 100);
-        const tags = (p.tags || []).slice(0, 4).map(t => `<span class="pat-tag">${esc(t)}</span>`).join('');
-        return `<div class="pat-item" onclick="document.querySelector('[data-type=pattern]').click()" title="点击查看全部模式">
-          <div class="pat-content">${esc(p.content.slice(0, 60))}${p.content.length>60?'…':''}</div>
-          <div class="pat-meta">
-            <span class="pat-stat">${p.evidence_count}次 · 置信${conf}%</span>
-            ${tags}
-          </div>
-        </div>`;
-    }).join('');
-    if (patterns.length > 5) {
-        body.innerHTML += `<div class="pat-more" onclick="document.querySelector('[data-type=pattern]').click()">查看全部 ${patterns.length} 个模式 →</div>`;
+export function renderIntuitionPanel() {
+    const body = $('intu-body');
+    const count = $('intu-count');
+    const tabCnt = $('tab-cnt-intu');
+    if (!body) return;
+    const traits = (universe.userModel || []).filter(e => ['stable_trait', 'active_hypothesis'].includes(e.type));
+    const patterns = (universe.patterns || []).filter(p => p.status === 'active');
+    const total = traits.length + patterns.length;
+    if (count) count.textContent = total;
+    if (tabCnt) tabCnt.textContent = total;
+    if (!total) {
+        body.innerHTML = '<div class="arch-empty">尚无直觉与行为规律沉淀</div>';
+        return;
     }
+    let html = '';
+    if (traits.length) {
+        html += `<div class="intu-group-label">直觉认知 (${traits.length})</div>`;
+        html += traits.slice(0, 12).map(e => {
+            const pct = Math.round((e.confidence || 0) * 100);
+            const qual = e.source_quality === 'direct_statement' ? '直述' : '推断';
+            const tyLabel = e.type === 'stable_trait' ? '特质' : '假设';
+            return `<div class="intu-entry">
+                <div class="intu-content">${esc(e.content)}</div>
+                <div class="intu-meta">
+                    <span>${tyLabel} · ${qual}</span>
+                    <div class="intu-track"><div class="intu-fill" style="width:${pct}%"></div></div>
+                    <span>${pct}% · ${e.evidence_count || 0}次</span>
+                </div>
+            </div>`;
+        }).join('');
+    }
+    if (patterns.length) {
+        html += `<div class="intu-group-label">积累规律 (${patterns.length})</div>`;
+        html += patterns.slice(0, 10).map(p => {
+            const pct = Math.round((p.confidence || 0) * 100);
+            return `<div class="intu-entry">
+                <div class="intu-content">${esc(p.content)}</div>
+                <div class="intu-meta">
+                    <span>规律</span>
+                    <div class="intu-track"><div class="intu-fill" style="width:${pct}%"></div></div>
+                    <span>${pct}% · ${p.evidence_count || 0}次</span>
+                </div>
+            </div>`;
+        }).join('');
+    }
+    body.innerHTML = html;
 }
 
-// ── 合并提案队列（AI 的疑问 → User 裁决）──
-export function renderMergeProposals() {
-    const box = $('merge-proposals');
-    const body = $('mq-body');
-    const proposals = universe.mergeProposals || [];
-    if (!proposals.length) { box.style.display = 'none'; return; }
-    box.style.display = 'block';
-    $('mq-count').textContent = proposals.length + ' 待裁决';
-    body.innerHTML = '';
-    proposals.forEach(p => {
-        const item = document.createElement('div');
-        item.className = 'mq-item';
-        const q = document.createElement('div');
-        q.className = 'mq-q';
-        q.innerHTML = `<strong>${esc(p.a_name)}</strong>（${p.a_fc || 0}星）和 <strong>${esc(p.b_name)}</strong>（${p.b_fc || 0}星）是同一个吗？`;
-        const reason = document.createElement('div');
-        reason.className = 'mq-reason';
-        reason.textContent = `依据：${p.reason || '?'}${p.shared ? ` · 共享${p.shared}条记忆` : ''}`;
-        const actions = document.createElement('div');
-        actions.className = 'mq-actions';
-        const mkBtn = (label, cls, decision) => {
-            const b = document.createElement('button');
-            b.className = 'mq-btn ' + cls;
-            b.textContent = label;
-            b.addEventListener('click', async () => {
-                b.disabled = true;
-                try {
-                    await decideMergeProposal(p.id, decision);
-                    item.remove();
-                    const left = universe.mergeProposals.length;
-                    if (!left) box.style.display = 'none';
-                    else $('mq-count').textContent = left + ' 待裁决';
-                } catch (e) {
-                    b.disabled = false;
-                    b.textContent = '失败，重试';
-                }
-            });
-            return b;
-        };
-        actions.appendChild(mkBtn('是，合并', 'approve', 'approve'));
-        actions.appendChild(mkBtn('不是', 'reject', 'reject'));
-        item.appendChild(q); item.appendChild(reason); item.appendChild(actions);
-        body.appendChild(item);
-    });
-}
-
-// ── v5.0: 核心洞察编辑 ──
-async function loadCoreInsight() {
-    try {
-        const r = await fetch(MEMORY_API.coreInsight, { headers: authHeaders() });
-        const d = await r.json();
-        if (d.ok) {
-            $('ci-editor').value = d.insight || '';
-            if (d.updated_at) {
-                $('ci-updated').textContent = '更新于 ' + new Date(d.updated_at).toLocaleString('zh-CN');
-            }
-        }
-    } catch (_) {}
-}
-export async function renderCoreInsight() {
-    await loadCoreInsight();
-    $('ci-save').addEventListener('click', async () => {
-        const insight = $('ci-editor').value.trim();
-        if (!insight) return;
-        $('ci-save').disabled = true;
-        $('ci-save').textContent = '保存中…';
-        try {
-            const r = await fetch(MEMORY_API.coreInsight, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json', ...authHeaders() },
-                body: JSON.stringify({ insight }),
-            });
-            const d = await r.json();
-            if (d.ok) {
-                $('ci-save').textContent = '已保存';
-                $('ci-updated').textContent = '更新于 ' + new Date().toLocaleString('zh-CN');
-            } else {
-                $('ci-save').textContent = '失败，重试';
-            }
-        } catch (_) {
-            $('ci-save').textContent = '失败，重试';
-        }
-        $('ci-save').disabled = false;
-    });
+export function renderPossessionsPanel() {
+    const body = $('poss-body');
+    const count = $('poss-count');
+    const tabCnt = $('tab-cnt-poss');
+    if (!body) return;
+    const active = universe.possessions?.active || [];
+    const retired = universe.possessions?.retired || [];
+    if (count) count.textContent = active.length;
+    if (tabCnt) tabCnt.textContent = active.length;
+    if (!active.length && !retired.length) {
+        body.innerHTML = '<div class="arch-empty">尚无在役持有物记录</div>';
+        return;
+    }
+    let html = active.map(item => `
+        <div class="poss-card">
+            <div class="poss-card-top">
+                <span class="poss-label">◈ ${esc(item.label)}</span>
+                <span class="poss-badge">在役</span>
+            </div>
+            <div class="poss-summary">${esc(item.summary)}</div>
+            ${item.observed_at ? `<div class="poss-date">记录于 ${esc(String(item.observed_at).slice(0, 10))}</div>` : ''}
+        </div>
+    `).join('');
+    if (!active.length) {
+        html += '<div class="arch-empty">当前没有在役持有物</div>';
+    }
+    if (retired.length) {
+        html += `<details class="poss-retired-fold">
+            <summary>已退役 / 替换记录 (${retired.length})</summary>
+            ${retired.slice(0, 12).map(item => `
+                <div class="poss-retired-row">
+                    <strong>${esc(item.label)}</strong> · ${esc(item.summary || '')}
+                </div>
+            `).join('')}
+        </details>`;
+    }
+    body.innerHTML = html;
 }
 
 // ── 折叠面板初始化 ──
 export function initPanelEvents() {
-    $('panel-close').addEventListener('click', hidePanel);
-    $('arch-header').addEventListener('click', () => {
-        $('archlog').classList.toggle('collapsed'); $('archlog').classList.toggle('expanded');
-        const archExp = $('archlog').classList.contains('expanded');
-        $('model-panel').style.bottom = archExp ? '272px' : '68px';
-        closeModelDetail();
-    });
-    $('mp-header').addEventListener('click', () => {
-        $('model-panel').classList.toggle('collapsed'); $('model-panel').classList.toggle('expanded');
-    });
+    $('panel-close')?.addEventListener('click', hidePanel);
     loadPipelineStatus();
     setInterval(loadPipelineStatus, 5 * 60 * 1000);
 }

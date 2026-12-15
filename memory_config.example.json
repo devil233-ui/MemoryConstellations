@@ -29,8 +29,8 @@
     "deep_cycle_idle_minutes": 60
   },
   "pipeline": {
-    "_comment": "Safe rollout defaults. Switch only after focused tests and a real end-to-end acceptance run.",
-    "mode": "legacy",
+    "_comment": "Modern fragment-first pipeline enabled by default. Plug your preferred model adapter via settings, env, or custom backend.",
+    "mode": "modern",
     "chat_read_mode": "legacy",
     "semantic_maintenance": "backfill",
     "persona_writer": {

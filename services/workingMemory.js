@@ -7,6 +7,7 @@ const { normalizeEmotionalWeight } = require('../utils/emotionalWeight');
 
 const MAX_POOL_SIZE = 5;
 const TTL_MS = 30 * 60 * 1000;
+const FALLBACK_EXPIRY_MS = 48 * 60 * 60 * 1000;
 
 // 内存缓存：fragmentKey → { key, content, emotional_weight, _rrf, topicEmbedding, lastBoostedAt }
 let pool = new Map();
@@ -136,9 +137,18 @@ async function getBoostMap(userMessage) {
 function updatePool(fragments) {
   if (!fragments || fragments.length === 0) return;
 
+  let modernMode = false;
+  try {
+    modernMode = require('./memoryConfig').getConfig()?.pipeline?.mode === 'modern';
+  } catch {}
+  const eligible = modernMode
+    ? fragments.filter(f => f && (f.projection_key || f.verified === true || f.source_table === 'memory_search_projection'))
+    : fragments;
+  if (!eligible.length) return;
+
   const emb = lastQueryEmbedding;  // 使用 getBoostMap 时缓存的 embedding
 
-  for (const f of fragments.slice(0, MAX_POOL_SIZE)) {
+  for (const f of eligible.slice(0, MAX_POOL_SIZE)) {
     const key = `${f.source_table || 'fragment'}-${f.id}`;
     // LRU：如果已存在，更新；否则添加（超限时淘汰最旧的）
     if (pool.has(key)) {
@@ -174,7 +184,7 @@ function getRecentFragments() {
     const now = Date.now();
     const result = [];
     for (const [key, entry] of pool) {
-        if (now - entry.lastBoostedAt < TTL_MS) {
+        if (now - entry.lastBoostedAt < Math.min(TTL_MS, FALLBACK_EXPIRY_MS)) {
             const [source_table, idStr] = key.split('-');
             result.push({ id: parseInt(idStr), content: entry.content, source_table });
         }
@@ -182,4 +192,4 @@ function getRecentFragments() {
     return result;
 }
 
-module.exports = { getBoostMap, updatePool, getRecentFragments };
+module.exports = { getBoostMap, updatePool, getRecentFragments, FALLBACK_EXPIRY_MS };

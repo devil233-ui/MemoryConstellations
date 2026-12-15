@@ -3,7 +3,7 @@
 // 初始化、交互事件、主 rAF 循环、定时刷新
 // ========================================
 
-import { loadUniverse, universe, conById, bumpAccess, GALAXIES, OWN_GALAXY_ID } from './data.js';
+import { loadUniverse, loadPossessions, universe, conById, bumpAccess, GALAXIES, OWN_GALAXY_ID } from './data.js';
 import { view, onViewChange, gotoUniverse, gotoGalaxy, gotoConstellation, gotoStar, goUp } from './state.js';
 import {
     initRender, resizeRender, drawFrame, hitTest, onDataLoaded,
@@ -12,9 +12,11 @@ import {
 import {
     renderBreadcrumb, renderTopCount, showConnectionLost,
     showStarPanel, showConPanel, showCorePanel, hidePanel,
-    showTooltip, hideTooltip, renderArchlog, renderModelPanel, initPanelEvents,
-    renderMergeProposals, renderCoreInsight,
+    showTooltip, hideTooltip, renderArchlog, renderModelPanel,
+    renderIntuitionPanel, renderPossessionsPanel, initPanelEvents, closeModelDetail,
 } from './panels.js';
+import { initMobileUI } from './mobile.js';
+import { initVault, isVaultOpen, closeVault } from './vault.js';
 import { MEMORY_API } from './api.js';
 import { formatUtcTimestamp } from './time.js';
 
@@ -195,8 +197,9 @@ async function refresh() {
         renderBreadcrumb();
         renderArchlog();
         renderModelPanel();
-        renderMergeProposals();
-        renderCoreInsight();
+        renderIntuitionPanel();
+        renderPossessionsPanel();
+        loadPossessions().then(() => renderPossessionsPanel());
     } catch (err) {
         console.error('[memory] load error:', err);
         showConnectionLost();
@@ -397,12 +400,30 @@ function initStardustLens() {
     });
     // ESC to close
     document.addEventListener('keydown', e => {
-        if (e.key === 'Escape') closeStardust();
+        if (e.key === 'Escape') {
+            if (isVaultOpen()) { closeVault(); return; }
+            closeStardust();
+        }
     });
+}
+
+function openFragmentById(fid) {
+    const starId = 'f' + fid;
+    for (const con of universe.constellations) {
+        const star = (con.stars || []).find(s => s.id === starId);
+        if (star) {
+            gotoConstellation(con.id);
+            showStarPanel(star, con.id);
+            return;
+        }
+    }
+    openStardust();
 }
 
 initRender(document.getElementById('bg'), mc);
 initPanelEvents();
+initMobileUI({ closeModelDetail });
+initVault({ onOpenFragment: openFragmentById });
 initGalaxyPills();
 renderBreadcrumb();
 initStardustLens();

@@ -404,6 +404,28 @@ function drawGalaxy(T, alpha, hovered, selected) {
             const pulse = Math.sin(T * 1.25 + st.phase) * 0.18 + 0.9;
             drawStar(p.x, p.y, st.baseR * camera.scale, pc.con.rgb, st.star.conf || 0.5, conAlpha, pulse, false, false, T, st.star.lifecycle);
         });
+        // 收藏星座：星环徽记 + 环绕微光
+        if (pc.con.collection) {
+            const rr = Math.max(pc.r, 22) * camera.scale;
+            ctx.save();
+            ctx.translate(cp.x, cp.y);
+            ctx.rotate(-0.34);
+            ctx.beginPath();
+            ctx.ellipse(0, 0, rr * 1.18, rr * 0.44, 0, 0, Math.PI * 2);
+            ctx.strokeStyle = `rgba(255,213,128,${(isHov ? 0.56 : 0.30) * conAlpha})`;
+            ctx.lineWidth = isHov ? 1.2 : 0.85;
+            ctx.stroke();
+            for (let k = 0; k < 2; k++) {
+                const ang = T * (0.38 + k * 0.14) + k * Math.PI;
+                const ox = Math.cos(ang) * rr * 1.18;
+                const oy = Math.sin(ang) * rr * 0.44;
+                ctx.beginPath();
+                ctx.arc(ox, oy, isHov ? 2.1 : 1.5, 0, Math.PI * 2);
+                ctx.fillStyle = `rgba(255,224,158,${0.82 * conAlpha})`;
+                ctx.fill();
+            }
+            ctx.restore();
+        }
         // hover 范围环（用点击半径 hitR）
         if (isHov) {
             const hr = (pc.hitR || pc.r) * camera.scale;

@@ -65,6 +65,10 @@ function publish(db, candidateId, draft, meta) {
             .run(now, candidateId, checked.input.input_hash);
         protocol.enqueueJob(db, { stage: 'search_projection', targetType: 'memory', targetId: memoryId,
             inputRevision: revision, inputHash: checked.input.input_hash, priority: meta.priority });
+        if (entityId) {
+            protocol.enqueueJob(db, { stage: 'profile_status', targetType: 'entity', targetId: entityId,
+                inputRevision: revision, inputHash: checked.input.input_hash, priority: meta.priority });
+        }
         return db.prepare('SELECT * FROM memory_episode_publications WHERE candidate_id=?').get(candidateId);
     })();
 }

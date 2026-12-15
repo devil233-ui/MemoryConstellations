@@ -87,6 +87,11 @@ function projectionCurrent(db, row) {
         return readablePossession(db, possession) && Number(row.revision) === Number(possession?.revision)
             && row.input_hash === possession?.input_hash;
     }
+    if (row.target_type === 'collection') {
+        if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_collections'").get()) return false;
+        const col = db.prepare("SELECT id,status FROM memory_collections WHERE id=?").get(row.target_id);
+        return col?.status === 'active';
+    }
     return false;
 }
 

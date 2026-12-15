@@ -78,8 +78,13 @@ function isCoreIdentityComposite(value) {
         && normalized.includes(user) && normalized.includes(ai);
 }
 
+function getConfig() {
+    return resolved;
+}
+
 module.exports = {
     config: resolved,
+    getConfig,
     USER: resolved.user,
     AI: resolved.ai,
     SKIP_NAMES,

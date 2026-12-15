@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const root = path.resolve(__dirname, '..');
-const files = ['README.md', 'OSS_SETUP.md', ...fs.readdirSync(path.join(root, 'docs'))
+const files = ['README.md', 'README.en.md', 'OSS_SETUP.md', ...fs.readdirSync(path.join(root, 'docs'))
     .filter(name => name.endsWith('.md')).map(name => `docs/${name}`)];
 const missing = [];
 

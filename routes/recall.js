@@ -17,6 +17,7 @@ const readMode = require('../services/memoryReadMode');
 const verifiedSearch = require('../services/memorySearchProjection');
 const chatPacket = require('../services/memoryChatPacket');
 const verifiedVectors = require('../services/memoryVectorProjection');
+const continuity = require('../services/memoryContinuity');
 const router = express.Router();
 
 function vectorTimeoutMs(value = process.env.MEMORY_VECTOR_QUERY_TIMEOUT_MS) {
@@ -60,23 +61,29 @@ router.post('/recall', async (req, res) => {
                 const vectorRows = await within(verifiedVectors.query(db, q, candidates).catch(() => []), timeoutMs);
                 const rows = verifiedSearch.fuse(sqlRows, vectorRows, n, { query: q });
                 const packet = chatPacket.build(rows);
+                const cont = continuity.recallContext(db, q, { tokenBudget: 520 });
+                const baseFormatted = chatPacket.format(packet);
+                const formatted = cont.text ? `${baseFormatted}\n\n${cont.text}`.trim() : baseFormatted;
                 return res.json({ success: true, query: q, count: packet.units.length,
-                    formatted: chatPacket.format(packet), packet,
+                    formatted, packet, continuity: cont,
                     retrieval: { strategy: 'reciprocal_rank_fusion', vector_timeout_ms: timeoutMs } });
             } finally {
                 gate.release(db, lease.token);
             }
         }
         const memories = await searchHybrid(q, n);
+        const cont = continuity.recallContext(db, q, { tokenBudget: 520 });
 
-        const formatted = memories.length > 0
+        let formatted = memories.length > 0
             ? `【记忆库检索结果】\n${formatHybridContext(memories)}`
             : '记忆库中没有找到相关记忆。';
+        if (cont.text) formatted += `\n\n${cont.text}`;
 
         res.json({
             success: true,
             query: q,
             count: memories.length,
+            continuity: cont,
             formatted,
         });
     } catch (e) {

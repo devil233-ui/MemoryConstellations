@@ -8,12 +8,17 @@ let active = null;
 const REVIEW_STAGES = Object.freeze([
     'fragment_classification', 'node_review',
     'constellation_discovery', 'constellation_identity', 'constellation_admission',
-    'episode_publish', 'profile_facts', 'profile_status', 'correction_review',
+    'episode_publish', 'profile_facts', 'correction_review',
     'possession_sync',
 ]);
 
-function configuredBackend(options) {
+function configuredBackend(options = {}) {
     if (options.maintenanceBackend) return options.maintenanceBackend;
+    if (process.env.MEMORY_MAINTENANCE_BACKEND) {
+        const mod = require(process.env.MEMORY_MAINTENANCE_BACKEND);
+        if (typeof mod?.propose === 'function') return mod;
+        if (typeof mod?.createAdapter === 'function') return mod.createAdapter(options);
+    }
     if (process.env.ALLOW_MEMORY_CODEX_CLI !== '1') return null;
     return require('./memoryCodexBackend').createCliAdapter({
         cwd: process.env.MEMORY_CODEX_ISOLATED_CWD,

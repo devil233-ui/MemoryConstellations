@@ -72,6 +72,8 @@ export const universe = {
     constellations: [],   // 普通星座（不含双星核心）
     core: [],             // 双星核心档案
     userModel: [],
+    possessions: { active: [], retired: [] },
+    collections: [],
     archlog: [],
     mergeProposals: [],   // 待用户裁决的合并提案
     bridges: [],          // 星座桥 [{a, b, weight}]（conId 对）
@@ -182,6 +184,8 @@ export async function loadUniverse() {
     universe.core = data.core || [];
     universe.userModel = data.cognitiveModel || [];   // 后端 /universe 返回的键名是 cognitiveModel
     universe.patterns = data.patterns || [];
+    universe.possessions = data.possessions || { active: [], retired: [] };
+    universe.collections = data.collections || [];
     universe.archlog = data.archlog || [];
     universe.mergeProposals = data.mergeProposals || [];
     universe.bridges = bridges;
@@ -197,6 +201,16 @@ export function consOfGalaxy(galaxyId) {
 
 export function conById(id) {
     return universe.constellations.find(c => c.id === id) || null;
+}
+
+export async function loadPossessions() {
+    try {
+        const resp = await fetch(MEMORY_API.possessions, AUTH());
+        if (!resp.ok) return universe.possessions;
+        const data = await resp.json();
+        universe.possessions = { active: data.active || [], retired: data.retired || [] };
+    } catch (_) {}
+    return universe.possessions;
 }
 
 // 碎片访问打点（刷新 decay 亮度），fire-and-forget

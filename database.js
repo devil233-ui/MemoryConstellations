@@ -1378,6 +1378,14 @@ function initDatabase() {
         require('./services/memoryFragmentEvidence').migrate, { critical: true });
     runFunctionMigration(126, 'active possessions and possession search projection',
         require('./services/memoryPossessions').migrate, { critical: true });
+    runMigration(127, 'episode event threads and story threads', `
+        ${require('./services/memoryEventOrganization').SCHEMA}
+        ${require('./services/memoryStoryOrganization').SCHEMA}
+    `, { critical: true });
+    runFunctionMigration(128, 'continuity collections working items and collection vectors', db => {
+        require('./services/memoryContinuity').migrate(db);
+        require('./services/memoryCollectionIndex').migrate(db);
+    }, { critical: true });
 
     // 种子数据：初始本体论类别（仅当表为空时插入）
     try {

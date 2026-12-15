@@ -7,7 +7,7 @@ const { isCoreIdentity } = require('./memoryConfig');
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS memory_search_projection (
     projection_key TEXT PRIMARY KEY,
-    target_type TEXT NOT NULL CHECK(target_type IN('claim','fragment','episode','saga','profile','possession')),
+    target_type TEXT NOT NULL CHECK(target_type IN('claim','fragment','episode','saga','profile','possession','collection')),
     target_id INTEGER NOT NULL,
     field TEXT,
     revision INTEGER NOT NULL,
@@ -118,15 +118,46 @@ function refreshPossession(db, possessionId) {
     return true;
 }
 
-function search(db, query, limit = 8) {
+function search(db, query, limit = 8, { kinds = null } = {}) {
     const terms = String(query || '').normalize('NFKC').toLocaleLowerCase().split(/\s+/).filter(Boolean);
     if (!terms.length) return [];
-    return db.prepare('SELECT * FROM memory_search_projection ORDER BY updated_at DESC LIMIT 500').all()
+    const kindList = Array.isArray(kinds) && kinds.length
+        ? kinds.map(k => String(k || '').trim()).filter(Boolean)
+        : null;
+    const whereSql = kindList ? `WHERE target_type IN (${kindList.map(() => '?').join(',')})` : '';
+    const params = kindList || [];
+    return db.prepare(`SELECT * FROM memory_search_projection ${whereSql} ORDER BY updated_at DESC LIMIT 500`).all(...params)
         .filter(row => policy.projectionCurrent(db, row))
         .map(row => ({ ...row, text: protocol.decrypt(row.text_enc), metadata: JSON.parse(row.metadata_json) }))
         .map(row => ({ ...row, score: terms.reduce((n, term) => n + (row.text.toLocaleLowerCase().includes(term) ? 1 : 0), 0) }))
         .filter(row => row.score > 0).sort((a, b) => b.score - a.score || b.updated_at - a.updated_at)
         .slice(0, Math.max(1, Math.min(Number(limit) || 8, 60)));
+}
+
+function refreshCollection(db, collectionId) {
+    if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_collections'").get()) return null;
+    const col = db.prepare('SELECT * FROM memory_collections WHERE id=? AND scope=?').get(collectionId, protocol.SCOPE);
+    const key = `collection:${collectionId}`;
+    if (!col || col.status !== 'active') { remove(db, key); return null; }
+    const members = db.prepare(`SELECT i.work_title,i.creator,i.format_edition,m.state
+        FROM memory_collection_memberships m
+        JOIN memory_collection_items i ON i.id=m.item_id
+        WHERE m.collection_id=? AND m.state!='removed'
+        ORDER BY m.updated_at DESC LIMIT 24`).all(collectionId);
+    const aliases = (() => { try { return JSON.parse(col.aliases_json || '[]'); } catch { return []; } })();
+    const text = [
+        `${col.name}${aliases.length ? ` (${aliases.join(', ')})` : ''} [${col.collection_kind}]`,
+        col.reported_scale ? `规模: ${col.reported_scale}` : '',
+        members.map(m => `${m.work_title}${m.creator ? ` - ${m.creator}` : ''}${m.format_edition ? ` (${m.format_edition})` : ''} [${m.state}]`).join('；'),
+    ].filter(Boolean).join('\n');
+    const inputHash = protocol.hash({ collection_id: collectionId, name: col.name, members });
+    put(db, key, 'collection', collectionId, 'collection', 1, inputHash, text, {
+        collection_kind: col.collection_kind,
+        coverage_state: col.coverage_state,
+        entity_id: col.entity_id || null,
+        material_at: col.updated_at,
+    });
+    return { key, input_hash: inputHash };
 }
 
 function materialTime(row) {
@@ -164,4 +195,4 @@ function fuse(sqlRows, vectorRows, limit = 8, { query = '', now = Date.now() } =
 }
 
 module.exports = { SCHEMA, put, remove, refreshClaim, refreshEpisode, refreshSaga, refreshProfile,
-    refreshPossession, search, fuse, hasExplicitDate };
+    refreshPossession, refreshCollection, search, fuse, hasExplicitDate };

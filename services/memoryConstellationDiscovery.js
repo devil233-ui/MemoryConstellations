@@ -351,7 +351,89 @@ function commit(db, decision) {
     })();
 }
 
+function coreStemName(name) {
+    return String(name || '').normalize('NFKC').toLowerCase()
+        .replace(/[《》「」【】（）()\[\]'"`·•\-_:：,.，。!！?？\s]+/g, '')
+        .replace(/(?:系列|项目|计划|活动|专题|周边|作品|事件|主题)$/u, '')
+        .trim();
+}
+
+function collectUnlinkedClusterAnchors(db, {
+    cooldownMs = 2 * 60 * 60 * 1000,
+    minClusterSize = 2,
+    minDistinctDays = 2,
+    limit = 12,
+    now = Date.now(),
+} = {}) {
+    const settingsTable = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='user_settings'").get();
+    const stateKey = 'discovery_unlinked_cluster_last_at';
+    if (settingsTable) {
+        const prev = db.prepare('SELECT setting_value FROM user_settings WHERE setting_key=?').get(stateKey);
+        if (prev && (now - Number(prev.setting_value || 0)) < cooldownMs) {
+            return { skipped: true, reason: 'cooldown', clusters: [], enqueued: 0 };
+        }
+    }
+    const fragmentEvidence = require('./memoryFragmentEvidence');
+    const rows = db.prepare(`SELECT f.id,r.evidence_id,f.entity,f.type,f.content,f.source_date,f.created_at
+        FROM memory_fragments f
+        LEFT JOIN memory_fragment_evidence_refs r ON r.fragment_id=f.id AND r.active=1
+        WHERE f.status='active' AND f.observation_state='quoted'
+          AND NOT EXISTS(SELECT 1 FROM memory_evidence_pool p WHERE p.claim_id=COALESCE(r.evidence_id, 1000000000 + f.id) AND p.state='grounded')
+          AND NOT EXISTS(SELECT 1 FROM fragment_entities fe WHERE fe.fragment_id=f.id AND COALESCE(fe.relation,'')!='rejected')
+        ORDER BY f.id DESC LIMIT 180`).all();
+
+    const buckets = new Map();
+    for (const row of rows) {
+        const stem = coreStemName(row.entity || '');
+        if (!stem || stem.length < 2) continue;
+        if (!buckets.has(stem)) buckets.set(stem, { stem, label: String(row.entity || '').trim(), rows: [], days: new Set() });
+        const b = buckets.get(stem);
+        b.rows.push(row);
+        const day = String(row.source_date || row.created_at || '').slice(0, 10);
+        if (day) b.days.add(day);
+    }
+
+    const clusters = [];
+    let enqueued = 0;
+    for (const bucket of buckets.values()) {
+        if (bucket.rows.length < minClusterSize || bucket.days.size < minDistinctDays) continue;
+        if (clusters.length >= limit) break;
+        const anchor = bucket.rows[bucket.rows.length - 1];
+        const existingActive = db.prepare(`SELECT id,status FROM entity_profiles
+            WHERE memory_scope=? AND status='dormant' AND LOWER(name)=LOWER(?)`).get(protocol.SCOPE, bucket.label);
+        if (existingActive) continue; // skip dormant entities in discovery
+        const evidenceId = anchor.evidence_id || fragmentEvidence.syntheticId(anchor.id);
+        let ev = null;
+        try { ev = fragmentEvidence.read(db, evidenceId); } catch {}
+        if (ev) {
+            protocol.enqueueJob(db, {
+                stage: 'constellation_discovery',
+                targetType: 'claim',
+                targetId: evidenceId,
+                inputRevision: ev.revision,
+                inputHash: ev.input_hash,
+                priority: protocol.BACKFILL_JOB_PRIORITY,
+            });
+            enqueued += 1;
+        }
+        clusters.push({
+            stem: bucket.stem,
+            label: bucket.label,
+            anchor_claim_id: anchor.id,
+            fragment_ids: bucket.rows.map(r => r.id),
+            distinct_days: bucket.days.size,
+        });
+    }
+    if (settingsTable) {
+        db.prepare(`INSERT INTO user_settings(setting_key,setting_value) VALUES(?,?)
+            ON CONFLICT(setting_key) DO UPDATE SET setting_value=excluded.setting_value`)
+            .run(stateKey, String(now));
+    }
+    return { skipped: false, clusters, enqueued };
+}
+
 module.exports = { SCHEMA, KINDS, MAX_HINTS, MAX_QUERY_HINTS, MAX_RELATED_EVIDENCE,
     MAX_SEMANTIC_ENTITIES, MAX_IN_FLIGHT_CANDIDATES, lexicalHintCandidates, relatedEvidence,
     existingEntities, cosineSimilarity, semanticEntities, semanticInFlightCandidates, enrichSnapshot,
+    coreStemName, collectUnlinkedClusterAnchors,
     snapshot, commit };

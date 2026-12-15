@@ -55,6 +55,9 @@ test('共享路由合同同时提供 Express pattern 与浏览器 URL builder', 
     assert.equal(routes.universe, '/api/memory/universe');
     assert.equal(routes.tracePattern, '/api/memory/trace/:fragmentId');
     assert.equal(routes.trace('fragment 1'), '/api/memory/trace/fragment%201');
+    assert.equal(routes.possessions, '/api/memory/possessions');
+    assert.equal(routes.collections, '/api/memory/collections');
+    assert.equal(routes.collection('c/1'), '/api/memory/collections/c%2F1');
     assert.equal(routes.mergeProposal('a/b'), '/api/memory/merge-proposal/a%2Fb');
     assert.ok(Object.isFrozen(routes));
 });
@@ -76,7 +79,7 @@ test('服务端 /api/memory 路由注册也只引用共享合同', () => {
 });
 
 test('新增浏览器 ES modules 可以被 JavaScript 引擎解析', () => {
-    for (const relative of ['js/memory/api.js', 'js/memory/time.js']) {
+    for (const relative of ['js/memory/api.js', 'js/memory/time.js', 'js/memory/vault.js', 'js/memory/mobile.js']) {
         const source = fs.readFileSync(path.join(root, relative), 'utf8');
         assert.doesNotThrow(() => new vm.SourceTextModule(source, { identifier: relative }));
     }

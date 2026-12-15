@@ -4,6 +4,7 @@ const protocol = require('./memoryProtocol');
 const evidenceStore = require('./memoryFragmentEvidence');
 
 const MAX_ACTIVE_SNAPSHOT = 50;
+const MAX_SYNC_ATTEMPTS = 5;
 const OUTCOMES = Object.freeze(['ignore', 'create', 'update', 'replace', 'retire']);
 const SLOT_KEY_RE = /^[a-z0-9][a-z0-9:_-]{1,95}$/;
 
@@ -238,5 +239,60 @@ function migrate(db) {
     }
 }
 
-module.exports = { SCHEMA, OUTCOMES, SLOT_KEY_RE, MAX_ACTIVE_SNAPSHOT, inputHash, read, readable,
-    activeSnapshot, snapshot, commit, migrate };
+async function runSyncBatch(db, backend, { limit = 10 } = {}) {
+    if (!backend || typeof backend.propose !== 'function') {
+        return { synced: 0, skipped: true, reason: 'backend_unconfigured' };
+    }
+    const jobs = protocol.leaseJobs(db, 'possession_sync', { limit });
+    let synced = 0;
+    for (const job of jobs) {
+        if (Number(job.attempts || 0) > MAX_SYNC_ATTEMPTS) {
+            protocol.finishJob(db, job, 'needs_review', 'possession_sync_max_retries');
+            continue;
+        }
+        try {
+            const snap = snapshot(db, job.target_id);
+            const decision = await backend.propose({ stage: 'possession_sync', job, input: snap });
+            if (decision && OUTCOMES.includes(decision.outcome)) {
+                commit(db, { ...decision, evidenceId: job.target_id,
+                    expectedRevision: snap.evidence.revision, inputHash: snap.evidence.input_hash },
+                    { priority: job.priority });
+                protocol.finishJob(db, job, 'done');
+                synced += 1;
+            } else {
+                protocol.finishJob(db, job, 'retry', 'possession_decision_invalid');
+            }
+        } catch (err) {
+            protocol.finishJob(db, job, Number(job.attempts || 0) >= MAX_SYNC_ATTEMPTS ? 'needs_review' : 'retry',
+                err.code || 'possession_sync_failed');
+        }
+    }
+    return { synced };
+}
+
+function listForUi(db) {
+    if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_possessions'").get()) {
+        return { active: [], retired: [] };
+    }
+    const rows = db.prepare(`SELECT * FROM memory_possessions WHERE scope=? ORDER BY updated_at DESC`)
+        .all(protocol.SCOPE)
+        .map(row => ({
+            id: row.id,
+            slot_key: row.slot_key,
+            label: row.label,
+            summary: protocol.decrypt(row.summary_enc),
+            status: row.status,
+            replaced_by_id: row.replaced_by_id || null,
+            retired_reason: row.retired_reason || null,
+            revision: row.revision,
+            sources: parseSources(row),
+            updated_at: row.updated_at,
+        }));
+    return {
+        active: rows.filter(r => r.status === 'active'),
+        retired: rows.filter(r => r.status !== 'active').slice(0, 30),
+    };
+}
+
+module.exports = { SCHEMA, OUTCOMES, SLOT_KEY_RE, MAX_ACTIVE_SNAPSHOT, MAX_SYNC_ATTEMPTS, inputHash, read, readable,
+    activeSnapshot, snapshot, commit, migrate, runSyncBatch, listForUi };

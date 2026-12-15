@@ -2,6 +2,7 @@
 <html lang="zh">
 <head>
 <meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Memory Constellations</title>
 <link rel="stylesheet" href="/styles/memory.css">
 </head>
@@ -34,6 +35,18 @@
   <div class="p-date" id="p-date"></div>
 </div>
 
+<div id="obs-dock">
+  <div id="obs-dock-bar">
+    <span class="od-title">观测面板</span>
+    <button id="obs-dock-close" type="button">✕</button>
+  </div>
+  <div id="obs-desktop-tabs" role="tablist" aria-label="记忆观测">
+    <button type="button" class="obs-tab" data-panel="model-panel">当前状态 <span class="obs-tab-count" id="tab-cnt-model">0</span></button>
+    <button type="button" class="obs-tab" data-panel="intuition-panel">直觉记忆 <span class="obs-tab-count" id="tab-cnt-intu">0</span></button>
+    <button type="button" class="obs-tab" data-panel="possessions-panel">持有物 <span class="obs-tab-count" id="tab-cnt-poss">0</span></button>
+    <button type="button" class="obs-tab" data-panel="archlog">观星手记</button>
+  </div>
+
 <div id="archlog" class="collapsed">
   <div id="arch-header">
     <div class="arch-pulse"></div>
@@ -47,39 +60,41 @@
 <div id="model-panel" class="collapsed">
   <div class="mp-header" id="mp-header">
     <div class="mp-dot"></div>
-    <span class="mp-title">认知模型</span>
+    <span class="mp-title">当前状态与概览</span>
     <span class="mp-chevron">▲</span>
   </div>
   <div id="mp-body"></div>
+</div>
+
+<div id="intuition-panel" class="collapsed">
+  <div id="intu-header">
+    <div class="intu-dot"></div>
+    <span class="intu-title">直觉记忆</span>
+    <span class="intu-sub">AI直觉 · 规律</span>
+    <span class="intu-count" id="intu-count">0</span>
+    <span class="intu-chevron">▲</span>
+  </div>
+  <div id="intu-body"></div>
+</div>
+
+<div id="possessions-panel" class="collapsed">
+  <div id="poss-header">
+    <div class="poss-dot"></div>
+    <span class="poss-title">在役持有物</span>
+    <span class="poss-sub">物品 · 替换链</span>
+    <span class="poss-count" id="poss-count">0</span>
+    <span class="poss-chevron">▲</span>
+  </div>
+  <div id="poss-body"></div>
 </div>
 
 <div id="model-detail">
   <div id="md-content"></div>
 </div>
 
-<div id="core-insight-panel" class="collapsed">
-  <div class="mp-header" id="ci-header">
-    <div class="mp-dot" style="background:#c9a96e"></div>
-    <span class="mp-title">核心洞察</span>
-    <span class="mp-chevron">▲</span>
-  </div>
-  <div id="ci-body" style="display:none">
-    <textarea id="ci-editor" rows="4" placeholder="AI 对 User 当前最深的理解……"></textarea>
-    <div style="margin-top:6px;font-size:11px;color:#888">
-      <span id="ci-updated"></span>
-      <button id="ci-save" style="margin-left:8px;padding:2px 10px">保存</button>
-    </div>
-  </div>
-</div>
+</div><!-- /#obs-dock -->
 
-<div id="merge-proposals" style="display:none">
-  <div class="mq-header">
-    <div class="mq-dot"></div>
-    <span class="mq-title">AI 的疑问</span>
-    <span class="mq-count" id="mq-count"></span>
-  </div>
-  <div id="mq-body"></div>
-</div>
+<button id="obs-launcher" type="button">观测面板</button>
 
 <div id="tt"></div>
 <div id="hint">scroll to zoom · drag to pan<br>click to dive in · Esc to surface</div>
@@ -100,6 +115,26 @@
     </div>
     <div id="stardust-body"></div>
     <div id="stardust-hint">点击信号展开详情 · 点击星座名跳转星图 · 点击空白处关闭</div>
+  </div>
+</div>
+<!-- 星环藏品柜 -->
+<div id="vault-overlay">
+  <div id="vault-lens">
+    <div id="vault-header">
+      <div class="vh-main">
+        <span class="vh-crest">✦</span>
+        <div>
+          <div id="vault-title">星环藏品</div>
+          <div id="vault-sub"></div>
+        </div>
+      </div>
+      <div class="vh-actions">
+        <button id="vault-mode-btn" type="button" class="vault-mode-btn">◎ 轨道</button>
+        <button id="vault-close" type="button">✕</button>
+      </div>
+    </div>
+    <div id="vault-filters"></div>
+    <div id="vault-body"></div>
   </div>
 </div>
 <!-- 导入聊天记录 弹窗 -->

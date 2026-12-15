@@ -56,4 +56,132 @@ function validateField(db, entityId, field, draft) {
     return { input, value, claimIds };
 }
 
-module.exports = { snapshot, validateField };
+const FACTS_MERGE_CONTRACT = 'profile-facts-merge-v1';
+const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
+
+function targetEligible(db, entityId) {
+    const entity = db.prepare('SELECT id,name,status FROM entity_profiles WHERE id=? AND memory_scope=?')
+        .get(entityId, protocol.SCOPE);
+    if (!entity || isCoreIdentity(entity)) return false;
+    if (['active', 'dormant'].includes(entity.status)) return true;
+    if (entity.status === 'seed') return require('./memoryConstellation').visible(db, entityId);
+    return false;
+}
+
+function extractCurrentFactsBaseline(db, input) {
+    const row = db.prepare(`SELECT value_enc,revision,producer,published_at
+        FROM memory_profile_field_publications WHERE entity_id=? AND field='facts'`).get(input.entity.id);
+    if (!row) {
+        return { text: '', items: [], published_at: 0, revision: 0, producer: null, covered_claim_ids: new Set() };
+    }
+    const text = protocol.decrypt(row.value_enc).trim();
+    const lines = text ? text.split('\n').map(s => s.trim()).filter(Boolean) : [];
+    const covered = new Set();
+    const hist = db.prepare(`SELECT claim_ids_json FROM memory_profile_field_history
+        WHERE entity_id=? AND field='facts' ORDER BY revision DESC LIMIT 1`).get(input.entity.id);
+    try {
+        for (const cid of JSON.parse(hist?.claim_ids_json || '[]')) covered.add(Number(cid));
+    } catch {}
+    return {
+        text,
+        items: lines,
+        published_at: Number(row.published_at || 0),
+        revision: Number(row.revision || 0),
+        producer: row.producer || null,
+        covered_claim_ids: covered,
+    };
+}
+
+function collectIncrementalFactFragments(db, input, baseline = { covered_claim_ids: new Set() }) {
+    const claims = Array.isArray(input?.claims) ? input.claims : [];
+    const deltaFragments = [];
+    const correctionFragments = [];
+    for (const claim of claims) {
+        if (baseline.covered_claim_ids.has(Number(claim.id))) continue;
+        const item = {
+            claim_id: claim.id,
+            text: claim.body,
+            duty: claim.duty?.duty || claim.duty,
+            temporal_state: claim.temporal_state,
+            source_date: (claim.sources || []).map(s => s.source_time).filter(Boolean).sort().at(-1) || null,
+        };
+        if (claim.domain === 'correction') correctionFragments.push(item);
+        else deltaFragments.push(item);
+    }
+    return { deltaFragments, correctionFragments };
+}
+
+function shouldRunFactsMerge(input, {
+    baseline,
+    deltaFragments = [],
+    correctionFragments = [],
+    anchorsChanged = false,
+    hasWithdrawn = false,
+    bootstrap = false,
+    forceRefine = false,
+    now = Date.now(),
+} = {}) {
+    if (forceRefine) return { run: true, reason: 'distill_existing_facts', action: 'run' };
+    if (bootstrap || !baseline?.text) {
+        return deltaFragments.length > 0 || correctionFragments.length > 0
+            ? { run: true, reason: 'bootstrap', action: 'run' }
+            : { run: false, reason: 'no_bootstrap_evidence', action: 'no_change' };
+    }
+    if (hasWithdrawn || correctionFragments.length > 0 || anchorsChanged) {
+        return { run: true, reason: 'correction_or_anchor_change', action: 'run' };
+    }
+    if (deltaFragments.length >= 3) {
+        return { run: true, reason: 'delta_threshold_reached', action: 'run' };
+    }
+    if (deltaFragments.length > 0 && baseline.published_at > 0 && (now - baseline.published_at) >= SEVEN_DAYS_MS) {
+        return { run: true, reason: 'debounce_window_elapsed', action: 'run' };
+    }
+    if (deltaFragments.length > 0) {
+        return { run: false, reason: 'debounced_below_threshold', action: 'defer' };
+    }
+    return { run: false, reason: 'no_delta', action: 'no_change' };
+}
+
+function factsMergePrompt(items) {
+    const { USER, AI } = require('./memoryConfig');
+    return `Maintain durable objective Facts for each Constellation entity using contract ${FACTS_MERGE_CONTRACT}.\n` +
+        `Participants: User=${USER.name}, Assistant=${AI.name}.\n` +
+        `Rules:\n` +
+        `1. Three-month test: drop one-off errands or transient noise unless they anchor a lasting preference, relationship, identity, project, or recurring pattern.\n` +
+        `2. Single-track incremental merge: preserve verified details from existing_facts while folding in new delta_fragments and applying any correction_fragments.\n` +
+        `3. When distillExisting is true or existing_facts exceeds 800 characters, compact repetitive phrasing without erasing durable distinct facts.\n` +
+        `4. Cite all supporting claim_ids verbatim from the bundle; never invent unverified claims.\n` +
+        `Return strict JSON: {"cases":[{"entity_id":1,"value":"...","claim_ids":[1,2]}]}.\n` +
+        JSON.stringify({ cases: items });
+}
+
+function validateMergedFacts(draft, item, { allowShrink = false } = {}) {
+    const value = String(draft?.value || '').trim();
+    if (!value) protocol.fail('facts_merge_empty_value');
+    const oldText = String(item?.baseline?.text || '').trim();
+    if (oldText && !allowShrink && !item?.hasWithdrawn && !item?.correctionFragments?.length) {
+        const oldLen = oldText.length;
+        const minLen = oldLen >= 800
+            ? Math.max(450, Math.floor(oldLen * 0.45))
+            : Math.floor(oldLen * 0.6);
+        if (value.length < minLen) {
+            protocol.fail('facts_merge_excessive_shrink');
+        }
+    }
+    const allowed = new Set((item?.input?.claims || []).map(c => Number(c.id)));
+    const claimIds = [...new Set((draft?.claim_ids || []).map(Number))].filter(id => allowed.has(id)).sort((a, b) => a - b);
+    if (!claimIds.length && allowed.size) protocol.fail('facts_merge_evidence_required');
+    return { value, claim_ids: claimIds };
+}
+
+module.exports = {
+    FACTS_MERGE_CONTRACT,
+    snapshot,
+    validateField,
+    targetEligible,
+    extractCurrentFactsBaseline,
+    collectIncrementalFactFragments,
+    shouldRunFactsMerge,
+    factsMergePrompt,
+    validateMergedFacts,
+};
