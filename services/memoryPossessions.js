@@ -279,7 +279,7 @@ function listForUi(db) {
         .map(row => ({
             id: row.id,
             slot_key: row.slot_key,
-            label: row.label,
+            label: row.label_enc ? protocol.decrypt(row.label_enc) : (row.label || ''),
             summary: protocol.decrypt(row.summary_enc),
             status: row.status,
             replaced_by_id: row.replaced_by_id || null,

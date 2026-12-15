@@ -96,6 +96,9 @@ async function main() {
             .get(`possession:${active.id}`).operation, 'delete');
         const current = possessions.read(db, replaced.possession_id);
         assert.equal(possessions.readable(db, current), true);
+        const listed = possessions.listForUi(db);
+        assert.equal(listed.active[0]?.label, 'Southwind field recorder');
+        assert.equal(listed.retired[0]?.label, 'Northstar field recorder');
 
         db.prepare("UPDATE messages SET content='The source sentence was corrected.' WHERE id=?").run(second.messageId);
         assert.equal(possessions.readable(db, current), false);
