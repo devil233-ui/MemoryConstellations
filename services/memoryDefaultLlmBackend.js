@@ -345,20 +345,21 @@ const STAGE_SPECS = Object.freeze({
     possession_sync: {
         buildPrompt(packet) {
             const { input } = packet;
+            const evidence = input.source || input.evidence;
             return {
                 system: `${getWorldContext('possession_sync')}\nDecide durable user possession update from current evidence. Return strict JSON only.`,
                 user: JSON.stringify({
                     task: 'sync_possession',
-                    evidence: input.evidence,
+                    evidence,
                     active_possessions: input.active_possessions || [],
-                    rules: input.rules,
+                    rules: input.contract || input.rules,
                     schema: { outcome: 'ignore|create|update|replace|retire', targetId: 0, slotKey: 'lowercase_slot_key', label: 'short name', summary: 'concise description' },
                 }),
             };
         },
         normalize(packet, draft) {
             const { input } = packet;
-            const ev = input.evidence;
+            const ev = input.source || input.evidence;
             const outcome = ['ignore', 'create', 'update', 'replace', 'retire'].includes(draft?.outcome)
                 ? draft.outcome : 'ignore';
             const targetId = ['ignore', 'create'].includes(outcome) ? 0 : Number(draft?.targetId || 0);

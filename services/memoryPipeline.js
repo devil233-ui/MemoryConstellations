@@ -8,6 +8,7 @@ const storyOrg = require('./memoryStoryOrganization');
 const constellation = require('./memoryConstellation');
 const discovery = require('./memoryConstellationDiscovery');
 const profiles = require('./memoryProfileFields');
+const profileProjection = require('./memoryProfileProjection');
 const statusRecompute = require('./memoryConstellationStatus');
 const search = require('./memorySearchProjection');
 const readMode = require('./memoryReadMode');
@@ -51,7 +52,7 @@ async function tick(db, options = {}) {
             ? discovery.collectUnlinkedClusterAnchors(db, { cooldownMs: options.discoveryCooldownMs })
             : { skipped: true, clusters: [], enqueued: 0 };
         const profileQueue = processStage(db, 'profile_projection', job => {
-            if (!profiles.targetEligible(db, job.target_id)) {
+            if (!profileProjection.targetEligible(db, job.target_id)) {
                 return { skipped: true, reason: 'profile_constellation_not_admitted' };
             }
             const enqueued = profiles.enqueueFields(db, job.target_id, { priority: job.priority });

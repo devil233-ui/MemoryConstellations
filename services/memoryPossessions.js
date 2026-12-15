@@ -255,7 +255,7 @@ async function runSyncBatch(db, backend, { limit = 10 } = {}) {
             const decision = await backend.propose({ stage: 'possession_sync', job, input: snap });
             if (decision && OUTCOMES.includes(decision.outcome)) {
                 commit(db, { ...decision, evidenceId: job.target_id,
-                    expectedRevision: snap.evidence.revision, inputHash: snap.evidence.input_hash },
+                    expectedRevision: snap.source.revision, inputHash: snap.source.input_hash },
                     { priority: job.priority });
                 protocol.finishJob(db, job, 'done');
                 synced += 1;
