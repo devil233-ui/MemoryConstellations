@@ -51,6 +51,10 @@ async function main() {
         assert.equal(scribe.incompleteBodyReason('It was repaired.'), 'scribe_dangling_reference');
         assert.equal(scribe.incompleteBodyReason("Avery's Pro."), 'scribe_dangling_reference');
         assert.match(scribe.buildPrompt([]).system, /same object and will be retrieved or updated together/);
+        assert.match(scribe.buildPrompt([]).system, /reflection or event, never as a blanket preference/);
+        const legacyScribeSrc = fs.readFileSync(path.join(__dirname, '..', 'services', 'scribe.js'), 'utf8');
+        assert.match(legacyScribeSrc, /严禁升格为针对整体对象的稳定 preference/);
+        assert.match(legacyScribeSrc, /严禁剥离上下文写成针对整部作品的全称定论/);
 
         const fictionMessage = addMessage('In the novel, the glass orchard floats above the sea.', { mode: 'roleplay' });
         await assert.rejects(() => scribe.runBatch(db.prepare('SELECT * FROM messages WHERE id=?').all(fictionMessage),

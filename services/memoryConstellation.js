@@ -93,6 +93,11 @@ function collectGraduatingSeedIds(db, { minApproved = 3, minDistinctDays = 2, mi
 function visible(db, entityId) {
     const row = db.prepare('SELECT id,status FROM entity_profiles WHERE id=? AND memory_scope=?').get(entityId, protocol.SCOPE);
     if (!row) return false;
+    const hasAdmissions = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_constellation_admissions'").get();
+    const admission = hasAdmissions
+        ? db.prepare('SELECT outcome FROM memory_constellation_admissions WHERE entity_id=?').get(entityId)
+        : null;
+    if (admission && admission.outcome !== 'admitted') return false;
     if (['active', 'dormant'].includes(row.status)) return true;
     if (row.status === 'seed') return collectGraduatingSeedIds(db).includes(Number(entityId));
     return false;

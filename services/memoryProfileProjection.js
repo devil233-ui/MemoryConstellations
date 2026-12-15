@@ -59,13 +59,38 @@ function validateField(db, entityId, field, draft) {
 const FACTS_MERGE_CONTRACT = 'profile-facts-merge-v1';
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
 
+function escapeRegExp(str) {
+    return String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+// Strip third-person quote wrappers ("说/表示/转述/澄清/提到/透露") while preserving
+// subjective attitude attributions such as "${USER.name}认为..." so localized opinions do not masquerade as absolute facts.
+function stripSourceVoice(value, userName = require('./memoryConfig').USER.name) {
+    let text = String(value || '').trim();
+    const safeUser = escapeRegExp(String(userName || '').trim());
+    if (!safeUser) return text;
+    const thirdSheRe = new RegExp(`(^|[。！？!?]\\s*)${safeUser}(?:说|表示|转述|澄清|提到|透露)她[：:，,\\s]*`, 'gi');
+    const plainRe = new RegExp(`(^|[。！？!?]\\s*)${safeUser}(?:说|表示|转述|澄清|提到|透露)[：:，,\\s]*`, 'gi');
+    const quoteByRe = new RegExp(`(^|[。！？!?]\\s*)据${safeUser}(?:说|描述|转述)[：:，,\\s]*`, 'gi');
+    for (let index = 0; index < 2; index++) {
+        text = text.replace(thirdSheRe, `$1${userName}`).replace(plainRe, '$1').replace(quoteByRe, '$1');
+    }
+    return text.trim();
+}
+
 function targetEligible(db, entityId) {
     const entity = db.prepare('SELECT id,name,status FROM entity_profiles WHERE id=? AND memory_scope=?')
         .get(entityId, protocol.SCOPE);
     if (!entity || isCoreIdentity(entity)) return false;
-    if (['active', 'dormant'].includes(entity.status)) return true;
-    if (entity.status === 'seed') return require('./memoryConstellation').visible(db, entityId);
-    return false;
+    const constellation = require('./memoryConstellation');
+    if (entity.status === 'seed') return constellation.visible(db, entityId);
+    if (!['active', 'dormant'].includes(entity.status)) return false;
+    const hasAdmissions = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_constellation_admissions'").get();
+    const admission = hasAdmissions
+        ? db.prepare('SELECT outcome FROM memory_constellation_admissions WHERE entity_id=?').get(entityId)
+        : null;
+    // Unreviewed legacy active/dormant entities remain eligible; explicitly reviewed non-admitted entities are blocked.
+    return !admission || admission.outcome === 'admitted';
 }
 
 function extractCurrentFactsBaseline(db, input) {
@@ -142,36 +167,48 @@ function shouldRunFactsMerge(input, {
     return { run: false, reason: 'no_delta', action: 'no_change' };
 }
 
-function factsMergePrompt(items) {
+function factsMergePrompt(items, now = Date.now()) {
     const { USER, AI } = require('./memoryConfig');
+    const { formatUtcInAppTimeZone } = require('../utils/time');
+    const today = (formatUtcInAppTimeZone(now, 'en-CA', { year: 'numeric', month: '2-digit', day: '2-digit' })
+        || new Date(now).toISOString()).slice(0, 10);
     return `Maintain durable objective Facts for each Constellation entity using contract ${FACTS_MERGE_CONTRACT}.\n` +
-        `Participants: User=${USER.name}, Assistant=${AI.name}.\n` +
+        `Participants: User=${USER.name}, Assistant=${AI.name}. Current date (today): ${today}.\n` +
         `Rules:\n` +
-        `1. Three-month test: drop one-off errands or transient noise unless they anchor a lasting preference, relationship, identity, project, or recurring pattern.\n` +
-        `2. Single-track incremental merge: preserve verified details from existing_facts while folding in new delta_fragments and applying any correction_fragments.\n` +
-        `3. When distillExisting is true or existing_facts exceeds 800 characters, compact repetitive phrasing without erasing durable distinct facts.\n` +
-        `4. Cite all supporting claim_ids verbatim from the bundle; never invent unverified claims.\n` +
-        `Return strict JSON: {"cases":[{"entity_id":1,"value":"...","claim_ids":[1,2]}]}.\n` +
-        JSON.stringify({ cases: items });
+        `1. Three-month test: drop one-off errands, single-day plans/meals/deliveries already expired relative to ${today}, or isolated instant snarks/rants (e.g. reflection reactions to a plot branch or minor detail) unless corroborated as a lasting stance; when keeping a durable criticism, preserve its "${USER.name} believes / for trigger ..." context.\n` +
+        `2. Single-track incremental merge: preserve verified details from existing_facts while folding in new delta_fragments and applying any correction_fragments; strip expired single-day logs when existing_facts already contains them or distillExisting is true.\n` +
+        `3. If existing_facts and anchors are empty (or existing_facts is already clean) and delta_fragments contain only transient noise, expired single-day items, or isolated instant reactions with no durable facts, return {"entity_id":...,"action":"no_change","value":"","claim_ids":[]} — never fabricate hollow Facts.\n` +
+        `4. When distillExisting is true or existing_facts exceeds 800 characters, compact repetitive phrasing without erasing durable distinct facts.\n` +
+        `5. Cite all supporting claim_ids verbatim from the bundle; never invent unverified claims.\n` +
+        `Return strict JSON: {"cases":[{"entity_id":1,"action":"update","value":"...","claim_ids":[1,2]}]}.\n` +
+        JSON.stringify({ today, cases: items });
 }
 
 function validateMergedFacts(draft, item, { allowShrink = false } = {}) {
+    const oldText = String(item?.baseline?.text || '').trim();
+    const hasAnchors = Array.isArray(item?.input?.anchors) && item.input.anchors.length > 0;
+    if (draft?.action === 'no_change') {
+        if (item?.anchorsChanged || item?.correctionFragments?.length > 0 || (!oldText && hasAnchors)) {
+            protocol.fail('facts_merge_update_required');
+        }
+        return { action: 'no_change', value: '', claim_ids: [] };
+    }
     const value = String(draft?.value || '').trim();
     if (!value) protocol.fail('facts_merge_empty_value');
-    const oldText = String(item?.baseline?.text || '').trim();
     if (oldText && !allowShrink && !item?.hasWithdrawn && !item?.correctionFragments?.length) {
         const oldLen = oldText.length;
+        const distill = Boolean(item?.distillExisting || item?.forceRefine);
         const minLen = oldLen >= 800
             ? Math.max(450, Math.floor(oldLen * 0.45))
-            : Math.floor(oldLen * 0.6);
-        if (value.length < minLen) {
+            : (distill ? Math.max(40, Math.floor(oldLen * 0.35)) : Math.floor(oldLen * 0.6));
+        if (oldLen >= 60 && value.length < minLen) {
             protocol.fail('facts_merge_excessive_shrink');
         }
     }
     const allowed = new Set((item?.input?.claims || []).map(c => Number(c.id)));
     const claimIds = [...new Set((draft?.claim_ids || []).map(Number))].filter(id => allowed.has(id)).sort((a, b) => a - b);
     if (!claimIds.length && allowed.size) protocol.fail('facts_merge_evidence_required');
-    return { value, claim_ids: claimIds };
+    return { action: 'update', value, claim_ids: claimIds };
 }
 
 module.exports = {
@@ -179,6 +216,7 @@ module.exports = {
     snapshot,
     validateField,
     targetEligible,
+    stripSourceVoice,
     extractCurrentFactsBaseline,
     collectIncrementalFactFragments,
     shouldRunFactsMerge,

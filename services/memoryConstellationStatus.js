@@ -27,9 +27,23 @@ function decryptContent(raw) {
     return text.startsWith('enc:') ? protocol.decrypt(text) : text;
 }
 
-function collectRecentEpisodesForEntity(db, entityId, { now = Date.now() } = {}) {
-    const rows = db.prepare(`SELECT m.id,m.title,m.content,m.entity_id,m.created_at,
-        p.published_at,c.claim_ids_json,c.entity_ids_json
+function parseTimestampMs(raw) {
+    if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+    if (!raw) return NaN;
+    const str = String(raw).trim();
+    const parsed = Date.parse(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(str) ? str.replace(' ', 'T') + 'Z' : str);
+    return parsed;
+}
+
+function episodeActive(ep, now = Date.now(), windowDays = STATUS_WINDOW_DAYS) {
+    const cutoff = now - windowDays * 86400 * 1000;
+    const ts = parseTimestampMs(ep.material_at || ep.published_at || ep.created_at);
+    return Number.isFinite(ts) && ts >= cutoff;
+}
+
+function collectRecentEpisodesForEntity(db, entityId, { now = Date.now(), windowDays = STATUS_WINDOW_DAYS } = {}) {
+    const rows = db.prepare(`SELECT m.id,m.title,m.content,m.entity_id,m.valid_from,m.created_at,
+        p.published_at,c.claim_ids_json,c.entity_ids_json,c.temporal_state
         FROM memory_episode_publications p
         JOIN memories m ON m.id=p.memory_id
         JOIN memory_episode_candidates c ON c.id=p.candidate_id
@@ -43,16 +57,95 @@ function collectRecentEpisodesForEntity(db, entityId, { now = Date.now() } = {})
         if (Number(row.entity_id) !== Number(entityId) && !eIds.includes(Number(entityId))) continue;
         let claimIds = [];
         try { claimIds = JSON.parse(row.claim_ids_json || '[]').map(Number).filter(n => n > 0); } catch {}
-        matched.push({
-            memory_id: row.id,
+        const materialAt = row.valid_from || row.created_at || row.published_at || null;
+        const ep = {
+            memory_id: Number(row.id),
             title: row.title || '',
             content: decryptContent(row.content).trim(),
             published_at: Number(row.published_at || 0),
             created_at: row.created_at,
+            material_at: materialAt,
+            temporal_state: row.temporal_state || 'unknown',
             claim_ids: claimIds,
-        });
+        };
+        ep.active = episodeActive(ep, now, windowDays);
+        matched.push(ep);
     }
     return matched;
+}
+
+// Isolate cross-entity Saga paragraphs strictly by current entity claims first,
+// then by memberEpisodeIds; never blindly fall back to paragraphs.at(-1).
+function sagaParagraph(saga, entityClaims = null, memberEpisodeIds = null) {
+    const paragraphs = Array.isArray(saga?.paragraphs) ? saga.paragraphs : [];
+    if (!paragraphs.length) return entityClaims?.length ? '' : (saga?.description || '');
+    const entityClaimIds = Array.isArray(entityClaims) && entityClaims.length
+        ? new Set(entityClaims.map(c => Number(c.id))) : null;
+    if (entityClaimIds) {
+        const claimHits = paragraphs.filter(para => (para.claim_ids || []).some(id => entityClaimIds.has(Number(id))));
+        if (claimHits.length) return claimHits[claimHits.length - 1]?.text || '';
+    }
+    if (memberEpisodeIds && memberEpisodeIds.size) {
+        const epHits = paragraphs.filter(para => (para.episode_ids || []).some(id => memberEpisodeIds.has(Number(id))));
+        if (epHits.length) return epHits[epHits.length - 1]?.text || '';
+    }
+    return '';
+}
+
+function collectSagasForEntity(db, entityId, memberEpisodes, input, { now = Date.now(), windowDays = STATUS_WINDOW_DAYS } = {}) {
+    if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_saga_publications'").get()) {
+        return [];
+    }
+    const rows = db.prepare(`SELECT p.saga_key,p.saga_id,p.episode_ids_json,p.payload_json,p.published_at,
+        s.title,s.description,s.status
+        FROM memory_saga_publications p
+        JOIN memory_sagas s ON s.id=p.saga_id
+        WHERE s.status='active'
+        ORDER BY p.published_at DESC LIMIT 40`).all();
+    const episodeById = new Map(memberEpisodes.map(ep => [Number(ep.memory_id), ep]));
+    const claimById = new Map((input?.claims || []).map(c => [Number(c.id), c]));
+    const out = [];
+    for (const row of rows) {
+        let epIds = [];
+        try { epIds = JSON.parse(row.episode_ids_json || '[]').map(Number).filter(n => n > 0); } catch {}
+        const members = epIds.map(id => episodeById.get(id)).filter(Boolean);
+        if (!members.length) continue;
+        let payload = {};
+        try { payload = JSON.parse(row.payload_json || '{}') || {}; } catch {}
+        const saga = {
+            id: Number(row.saga_id),
+            title: payload.title || row.title || '',
+            description: payload.description || row.description || '',
+            paragraphs: Array.isArray(payload.paragraphs) ? payload.paragraphs : [],
+            material_at: row.published_at || null,
+        };
+        members.sort((a, b) =>
+            (parseTimestampMs(a.material_at || a.published_at) || 0) - (parseTimestampMs(b.material_at || b.published_at) || 0)
+            || Number(a.memory_id) - Number(b.memory_id),
+        );
+        const latest = members[members.length - 1];
+        const memberEpIds = new Set(members.map(m => Number(m.memory_id)));
+        const memberClaims = members.flatMap(m => m.claim_ids).map(id => claimById.get(Number(id))).filter(Boolean);
+        // Only fall back to flat description when all saga episodes belong to this entity.
+        const text = saga.paragraphs.length
+            ? sagaParagraph(saga, memberClaims, memberEpIds)
+            : (epIds.every(id => memberEpIds.has(id)) ? (saga.description || '') : '');
+        if (!text) continue;
+        const active = members.some(ep => episodeActive(ep, now, windowDays));
+        out.push({
+            kind: 'saga',
+            id: saga.id,
+            title: saga.title,
+            material_at: latest.material_at || saga.material_at,
+            active,
+            temporal_state: latest.temporal_state || 'unknown',
+            claim_ids: [...new Set(members.flatMap(m => m.claim_ids))],
+            episode_ids: members.map(m => m.memory_id),
+            saga_ids: [saga.id],
+            text,
+        });
+    }
+    return out;
 }
 
 function statusEligibleClaim(claim, now = Date.now()) {
@@ -72,20 +165,49 @@ function collectFallbackStatusClaims(db, input, now = Date.now()) {
     return [...claims].sort((a, b) => Number(b.id) - Number(a.id)).slice(0, MAX_STATUS_LINES);
 }
 
+function derive(db, input, { now = Date.now(), windowDays = STATUS_WINDOW_DAYS } = {}) {
+    const entityId = Number(input?.entity?.id || 0);
+    const episodes = collectRecentEpisodesForEntity(db, entityId, { now, windowDays });
+    const sagas = collectSagasForEntity(db, entityId, episodes, input, { now, windowDays });
+
+    const episodeLines = episodes.map(ep => ({
+        kind: 'episode',
+        id: ep.memory_id,
+        title: ep.title,
+        material_at: ep.material_at || ep.published_at || ep.created_at,
+        active: ep.active,
+        temporal_state: ep.temporal_state,
+        claim_ids: ep.claim_ids,
+        episode_ids: [ep.memory_id],
+        saga_ids: [],
+        text: ep.title ? `${ep.title}：${ep.content}` : ep.content,
+    }));
+
+    const coveredEpisodeIds = new Set(sagas.flatMap(s => s.episode_ids));
+    const activeLines = [
+        ...sagas.filter(s => s.active),
+        ...episodeLines.filter(ep => ep.active && !coveredEpisodeIds.has(ep.id)),
+    ];
+    let selected = activeLines;
+    if (!selected.length) {
+        if (sagas.length) selected = [sagas[0]];
+        else if (episodeLines.length) selected = [episodeLines[0]];
+    }
+    selected = selected.slice(0, MAX_STATUS_LINES);
+
+    return { lines: selected };
+}
+
 function buildStatusLines(db, entityId, input, { now = Date.now() } = {}) {
-    const cutoff = now - STATUS_WINDOW_DAYS * 86400 * 1000;
-    const episodes = collectRecentEpisodesForEntity(db, entityId, { now });
-    const recentEpisodes = episodes.filter(ep => ep.published_at >= cutoff);
+    const derived = derive(db, { ...(input || {}), entity: { ...(input?.entity || {}), id: entityId } }, { now });
     const claimIds = new Set();
     const lines = [];
 
-    const sourceEpisodes = recentEpisodes.length ? recentEpisodes : episodes.slice(0, 1);
-    for (const ep of sourceEpisodes.slice(0, MAX_STATUS_LINES)) {
-        const tag = formatDateTag(ep.published_at || ep.created_at);
-        const headline = ep.title ? `${ep.title}：${ep.content}` : ep.content;
-        const clean = headline.replace(/\s+/g, ' ').trim().slice(0, 130);
+    for (const item of derived.lines.slice(0, MAX_STATUS_LINES)) {
+        const tag = formatDateTag(item.material_at);
+        const clean = String(item.text || '').replace(/\s+/g, ' ').trim().slice(0, 130);
         if (clean) lines.push(tag ? `[${tag}] ${clean}` : clean);
-        for (const cid of ep.claim_ids) claimIds.add(cid);
+        for (const cid of item.claim_ids || []) claimIds.add(Number(cid));
     }
 
     if (lines.length < MAX_STATUS_LINES) {
@@ -120,6 +242,9 @@ function recompute(db, entityId, { now = Date.now(), force = false } = {}) {
     if (!Number.isSafeInteger(id) || id < 1) return { outcome: 'skipped', reason: 'invalid_entity' };
     if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_profile_field_publications'").get()) {
         return { outcome: 'skipped', reason: 'profile_fields_not_ready' };
+    }
+    if (!profileProjection.targetEligible(db, id)) {
+        return { outcome: 'skipped', reason: 'profile_constellation_not_admitted' };
     }
 
     let input;
@@ -161,4 +286,4 @@ function recompute(db, entityId, { now = Date.now(), force = false } = {}) {
     };
 }
 
-module.exports = { STATUS_WINDOW_DAYS, MAX_STATUS_LINES, buildStatusLines, recompute };
+module.exports = { STATUS_WINDOW_DAYS, MAX_STATUS_LINES, sagaParagraph, derive, buildStatusLines, recompute };

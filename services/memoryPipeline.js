@@ -51,6 +51,9 @@ async function tick(db, options = {}) {
             ? discovery.collectUnlinkedClusterAnchors(db, { cooldownMs: options.discoveryCooldownMs })
             : { skipped: true, clusters: [], enqueued: 0 };
         const profileQueue = processStage(db, 'profile_projection', job => {
+            if (!profiles.targetEligible(db, job.target_id)) {
+                return { skipped: true, reason: 'profile_constellation_not_admitted' };
+            }
             const enqueued = profiles.enqueueFields(db, job.target_id, { priority: job.priority });
             try { statusRecompute.recompute(db, job.target_id); } catch {}
             return enqueued;

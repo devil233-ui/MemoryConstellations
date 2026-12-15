@@ -31,7 +31,9 @@ function snapshotForJob(db, job) {
     case 'profile_facts':
     case 'profile_status': {
         const field = job.stage === 'profile_facts' ? 'facts' : 'status';
-        input = { field, projection: require('./memoryProfileProjection').snapshot(db, job.target_id, field),
+        const proj = require('./memoryProfileProjection');
+        if (!proj.targetEligible(db, job.target_id)) protocol.fail('profile_constellation_not_admitted');
+        input = { field, projection: proj.snapshot(db, job.target_id, field),
             current: profileFields.readField(db, job.target_id, field) };
         break;
     }

@@ -53,7 +53,9 @@ function publish(db, decision) {
             .run(title, description, JSON.stringify(ids), sagaId);
         else sagaId = Number(db.prepare(`INSERT INTO memory_sagas(title,description,memory_ids,status)
             VALUES(?,?,?,'active')`).run(title, description, JSON.stringify(ids)).lastInsertRowid);
-        const payload = JSON.stringify({ title, description, episode_ids: ids });
+        const payloadObj = { title, description, episode_ids: ids };
+        if (Array.isArray(decision.paragraphs)) payloadObj.paragraphs = decision.paragraphs;
+        const payload = JSON.stringify(payloadObj);
         const now = Date.now();
         db.prepare(`INSERT INTO memory_saga_publications(saga_key,saga_id,episode_ids_json,input_hash,revision,producer,payload_json,published_at)
             VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(saga_key) DO UPDATE SET saga_id=excluded.saga_id,

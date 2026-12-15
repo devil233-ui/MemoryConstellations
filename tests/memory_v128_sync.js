@@ -219,6 +219,146 @@ async function main() {
     assert.equal(colHits.length, 1);
     assert.equal(colHits[0].target_type, 'collection');
 
+    // 11. Sanctuary 593c2ce7 Sync: Saga Isolation in Status, FactsMerge & Admission Eligibility
+    // 11a. stripSourceVoice preserves "认为" while stripping quote attribution wrappers
+    assert.equal(profileProj.stripSourceVoice(`${USER.name}认为这段设计很好`, USER.name), `${USER.name}认为这段设计很好`);
+    assert.equal(profileProj.stripSourceVoice(`${USER.name}说她很喜欢这件器皿`, USER.name), `${USER.name}很喜欢这件器皿`);
+    assert.equal(profileProj.stripSourceVoice(`${USER.name}说：很喜欢这件器皿`, USER.name), '很喜欢这件器皿');
+    assert.equal(profileProj.stripSourceVoice(`据${USER.name}转述，课程改期到周五`, USER.name), '课程改期到周五');
+
+    // 11b. factsMergePrompt injects today; validateMergedFacts handles empty no_change & distillExisting shrink floor
+    const fixedNow = Date.parse('2026-12-15T04:00:00Z');
+    const mergePrompt = profileProj.factsMergePrompt([{ entity_id: seedId, delta_fragments: [] }], fixedNow);
+    assert.match(mergePrompt, /"today":"2026-12-15"/);
+    assert.match(mergePrompt, /never fabricate hollow Facts/);
+    const emptyNoChange = profileProj.validateMergedFacts(
+        { action: 'no_change', value: '' },
+        { baseline: { text: '' }, input: { anchors: [], claims: [] } },
+    );
+    assert.equal(emptyNoChange.action, 'no_change');
+    assert.throws(() => profileProj.validateMergedFacts(
+        { action: 'no_change', value: '' },
+        { baseline: { text: '' }, input: { anchors: ['anchored'] }, claims: [] },
+    ), /facts_merge_update_required/);
+
+    const shortBaseline = 'River attends weekly ceramic classes at Pottery Studio and keeps notes about matte stone glazes.';
+    assert.throws(() => profileProj.validateMergedFacts(
+        { action: 'update', value: 'River attends ceramic classes at Pottery Studio.', claim_ids: [claims[4].id] },
+        { input: pSnap, baseline: { text: shortBaseline } },
+    ), /facts_merge_excessive_shrink/);
+    const refinedShort = profileProj.validateMergedFacts(
+        { action: 'update', value: 'River attends weekly ceramic classes at Pottery Studio.', claim_ids: [claims[4].id] },
+        { input: pSnap, baseline: { text: shortBaseline }, distillExisting: true },
+    );
+    assert.equal(refinedShort.action, 'update');
+
+    // 11c. Target eligibility blocks reviewed non-admitted entities while keeping unreviewed legacy active/dormant entities
+    const unreviewedDormantId = Number(db.prepare(`INSERT INTO entity_profiles(name,category,status,aliases,memory_scope)
+        VALUES('Legacy Workshop','place','dormant','[]','default')`).run().lastInsertRowid);
+    assert.equal(profileProj.targetEligible(db, unreviewedDormantId), true);
+    assert.equal(constellation.visible(db, unreviewedDormantId), true);
+
+    const rejectedEntityId = Number(db.prepare(`INSERT INTO entity_profiles(name,category,status,aliases,memory_scope)
+        VALUES('Transient Remark','topic','active','[]','default')`).run().lastInsertRowid);
+    const rejCandId = Number(db.prepare(`INSERT INTO memory_constellation_candidates(
+        input_hash,claim_ids_json,proposed_name,proposed_category,status,entity_id,created_at,updated_at)
+        VALUES('h1','[]','Transient Remark','topic','identity_resolved',?,1,1)`)
+        .run(rejectedEntityId).lastInsertRowid);
+    db.prepare(`INSERT INTO memory_constellation_admissions(
+        entity_id,candidate_id,input_hash,outcome,basis,parent_entity_id,reviewer,revision,updated_at)
+        VALUES(?,?,'h1','rejected','ordinary_detail',NULL,'test',1,1)`).run(rejectedEntityId, rejCandId);
+    assert.equal(profileProj.targetEligible(db, rejectedEntityId), false);
+    assert.equal(constellation.visible(db, rejectedEntityId), false);
+    assert.equal(statusSvc.recompute(db, rejectedEntityId).reason, 'profile_constellation_not_admitted');
+
+    // 11d. Status cross-entity Saga paragraph isolation & member-scoped activity/material_at
+    const aliceId = Number(db.prepare(`INSERT INTO entity_profiles(name,category,status,aliases,memory_scope)
+        VALUES('Alice','person','active','[]','default')`).run().lastInsertRowid);
+    const bobId = Number(db.prepare(`INSERT INTO entity_profiles(name,category,status,aliases,memory_scope)
+        VALUES('Bob','person','active','[]','default')`).run().lastInsertRowid);
+    const carterId = Number(db.prepare(`INSERT INTO entity_profiles(name,category,status,aliases,memory_scope)
+        VALUES('Carter','person','active','[]','default')`).run().lastInsertRowid);
+
+    const addEntityEp = async (eid, entName, text, dayTs, temporal = 'completed') => {
+        const msgId = addMsg('user', text, dayTs);
+        await scribe.runBatch(db.prepare('SELECT * FROM messages WHERE id=?').all(msgId),
+            scribe.lastCursor(db), { extractEntries: async () => [{
+                body: text, memory_type: 'event', subject: 'user',
+                domain: 'user_statement', temporal_state: temporal,
+                evidence: [{ message_id: msgId, quote: text }],
+            }] });
+        const fid = db.prepare('SELECT MAX(id) id FROM memory_fragments').get().id;
+        const c = protocol.readClaim(db, require('../services/memoryFragmentEvidence').syntheticId(fid));
+        classification.commit(db, { claimId: c.id, expectedRevision: c.revision, inputHash: c.input_hash,
+            outcome: 'linked', links: [{ entity_id: eid, role: 'subject' }], topics: ['iso'], reviewer: 'test' });
+        nodeReview.commit(db, { claimId: c.id, entityId: eid, role: 'subject', expectedRevision: c.revision,
+            inputHash: c.input_hash, verdict: 'supported', quote: text, reviewer: 'test' });
+        evidence.reconcile(db, c.id);
+        const cand = require('../services/memoryEpisodeCandidates').create(db, [c.id]);
+        const snap = require('../services/memoryEpisodeProjection').snapshot(db, cand.id);
+        const ep = eventOrg.appendOrMerge(db, cand.id, {
+            input_hash: snap.input_hash, title: `${entName} milestone`, content: text, claim_ids: [c.id], tags: ['iso'],
+        }, { producer: 'structured_reviewer', reviewer: 'test' });
+        db.prepare('UPDATE memories SET valid_from=? WHERE id=?').run(dayTs, ep.memory_id);
+        return { claim: c, memoryId: ep.memory_id };
+    };
+
+    const epAlice = await addEntityEp(aliceId, 'Alice', 'Alice scheduled the studio exhibition for December.', '2026-12-09 10:00:00', 'planned');
+    const epBob = await addEntityEp(bobId, 'Bob', 'Bob hosted an evening tea tasting session.', '2026-12-13 18:00:00', 'completed');
+    const epCarter = await addEntityEp(carterId, 'Carter', 'Carter dropped off framing samples in October.', '2026-10-01 09:00:00', 'completed');
+
+    const sagaMod = require('../services/memorySagaProjection');
+    const mixIds = [epAlice.memoryId, epBob.memoryId];
+    sagaMod.publish(db, {
+        sagaKey: 'shared-mix-1',
+        episodeIds: mixIds,
+        inputHash: sagaMod.inputHash(db, mixIds),
+        title: 'Shared Exhibition Arc',
+        description: 'Combined summary fallback',
+        paragraphs: [
+            { text: 'Dec 9: Alice prepared exhibition details.', episode_ids: [epAlice.memoryId], claim_ids: [epAlice.claim.id] },
+            { text: 'Dec 13: Bob hosted tea tasting night.', episode_ids: [epBob.memoryId], claim_ids: [epBob.claim.id] },
+        ],
+        producer: 'structured_story_org',
+    });
+
+    assert.equal(statusSvc.sagaParagraph({
+        paragraphs: [
+            { text: 'Alice para', episode_ids: [epAlice.memoryId], claim_ids: [epAlice.claim.id] },
+            { text: 'Bob para', episode_ids: [epBob.memoryId], claim_ids: [epBob.claim.id] },
+        ],
+    }, [epAlice.claim], new Set([epAlice.memoryId])), 'Alice para');
+    assert.equal(statusSvc.sagaParagraph({
+        paragraphs: [{ text: 'Bob para', episode_ids: [epBob.memoryId], claim_ids: [epBob.claim.id] }],
+    }, [epAlice.claim], new Set([epAlice.memoryId])), '');
+
+    const evalNow = Date.parse('2026-12-14T12:00:00Z');
+    const aliceDerived = statusSvc.derive(db, profileProj.snapshot(db, aliceId, 'status'), { now: evalNow });
+    assert.equal(aliceDerived.lines.length, 1);
+    assert.equal(aliceDerived.lines[0].text, 'Dec 9: Alice prepared exhibition details.');
+    assert.equal(aliceDerived.lines[0].material_at, '2026-12-09 10:00:00');
+    assert.doesNotMatch(aliceDerived.lines[0].text, /Bob|tea tasting/);
+
+    const mixedAgeIds = [epCarter.memoryId, epBob.memoryId];
+    sagaMod.publish(db, {
+        sagaKey: 'shared-mix-age',
+        episodeIds: mixedAgeIds,
+        inputHash: sagaMod.inputHash(db, mixedAgeIds),
+        title: 'Mixed Age Arc',
+        description: 'Combined mixed age fallback',
+        paragraphs: [
+            { text: 'Oct 1: Carter delivered framing samples.', episode_ids: [epCarter.memoryId], claim_ids: [epCarter.claim.id] },
+            { text: 'Dec 13: Bob hosted tea tasting night.', episode_ids: [epBob.memoryId], claim_ids: [epBob.claim.id] },
+        ],
+        producer: 'structured_story_org',
+    });
+    const carterDerived = statusSvc.derive(db, profileProj.snapshot(db, carterId, 'status'), { now: evalNow });
+    assert.equal(carterDerived.lines.length, 1);
+    assert.equal(carterDerived.lines[0].text, 'Oct 1: Carter delivered framing samples.');
+    assert.equal(carterDerived.lines[0].active, false);
+    assert.equal(carterDerived.lines[0].material_at, '2026-10-01 09:00:00');
+    assert.doesNotMatch(carterDerived.lines[0].text, /Bob|tea tasting/);
+
     console.log(JSON.stringify({ ok: true, schema: 128, v128_sync_verified: true }));
 }
 
