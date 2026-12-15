@@ -196,6 +196,15 @@ function eligible(db, evidenceId) {
     return evidence.duty !== 'unresolved' && require('./memoryProtocol').sourcesCurrent(db, evidence);
 }
 
+// 2026-12-16：只有主人本人的陈述/可观察行为才能进「持有物」同步。
+// services/memoryPossessions.js 的 validateAction 对 subject_kind!=='user' 或 domain 不在
+// 这两个值内的证据一律抛 possession_source_scope_invalid，排进去只会变成一条 needs_review。
+const POSSESSION_DOMAINS = new Set(['user_statement', 'observed_activity']);
+
+function possessionScopeEligible(evidence) {
+    return evidence.subject_kind === 'user' && POSSESSION_DOMAINS.has(evidence.domain);
+}
+
 function enqueueDirect(db, fragmentId, priority) {
     const protocol = require('./memoryProtocol');
     const evidence = direct(db, fragmentId);
@@ -205,11 +214,13 @@ function enqueueDirect(db, fragmentId, priority) {
         inputRevision: evidence.revision, inputHash: evidence.input_hash,
         priority: Math.max(Number(priority) || 0, protocol.LIVE_JOB_PRIORITY),
     });
-    protocol.enqueueJob(db, {
-        stage: 'possession_sync', targetType: 'fragment', targetId: evidence.id,
-        inputRevision: evidence.revision, inputHash: evidence.input_hash,
-        priority: Math.max(Number(priority) || 0, protocol.LIVE_JOB_PRIORITY),
-    });
+    if (possessionScopeEligible(evidence)) {
+        protocol.enqueueJob(db, {
+            stage: 'possession_sync', targetType: 'fragment', targetId: evidence.id,
+            inputRevision: evidence.revision, inputHash: evidence.input_hash,
+            priority: Math.max(Number(priority) || 0, protocol.LIVE_JOB_PRIORITY),
+        });
+    }
     return evidence;
 }
 

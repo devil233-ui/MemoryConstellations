@@ -36,10 +36,20 @@ function configuredBackend(options = {}, db = null) {
 
 async function drainReviews(db, backend, limit, target = {}) {
     const result = {};
+    const executor = require('./memoryCodexExecutor');
     for (const stage of REVIEW_STAGES) {
-        const rows = await require('./memoryCodexExecutor').runLeased(db, stage, backend,
+        const rows = await executor.runLeased(db, stage, backend,
             { limit, priorityBand: 'current', ...target });
-        if (rows.length) result[stage] = rows;
+        // 2026-12-16：current 带领完还有余量就领 backfill 带（priority < LIVE_JOB_PRIORITY）。
+        // 上游只领 current，而 constellation_admission 等阶段会排出 priority=-1 的 backfill 作业，
+        // 这些作业原本永远没人领，导致新星座停在 identity_resolved、画像 projection 一直不 eligible。
+        const remaining = Math.max(0, limit - rows.length);
+        const backfill = remaining > 0
+            ? await executor.runLeased(db, stage, backend,
+                { limit: remaining, priorityBand: 'backfill', ...target })
+            : [];
+        const merged = rows.concat(backfill);
+        if (merged.length) result[stage] = merged;
     }
     return result;
 }
