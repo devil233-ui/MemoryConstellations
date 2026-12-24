@@ -127,10 +127,10 @@ function search(db, query, limit = 8, { kinds = null } = {}) {
     const whereSql = kindList ? `WHERE target_type IN (${kindList.map(() => '?').join(',')})` : '';
     const params = kindList || [];
     return db.prepare(`SELECT * FROM memory_search_projection ${whereSql} ORDER BY updated_at DESC LIMIT 500`).all(...params)
-        .filter(row => policy.projectionCurrent(db, row))
         .map(row => ({ ...row, text: protocol.decrypt(row.text_enc), metadata: JSON.parse(row.metadata_json) }))
         .map(row => ({ ...row, score: terms.reduce((n, term) => n + (row.text.toLocaleLowerCase().includes(term) ? 1 : 0), 0) }))
-        .filter(row => row.score > 0).sort((a, b) => b.score - a.score || b.updated_at - a.updated_at)
+        .filter(row => row.score > 0 && policy.projectionCurrent(db, row))
+        .sort((a, b) => b.score - a.score || b.updated_at - a.updated_at)
         .slice(0, Math.max(1, Math.min(Number(limit) || 8, 60)));
 }
 
