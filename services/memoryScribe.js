@@ -10,6 +10,7 @@ const CONTRACT = 'complete-semantic-unit-v4';
 const MEMORY_TYPES = Object.freeze(['fact', 'preference', 'event', 'intention', 'state', 'observation', 'reflection']);
 const MAX_BODY_CHARS = 180;
 const MIN_RECOVERY_BATCH = 15;
+const MAX_REPLAY_MESSAGES = 70;
 const FAILURE_BACKOFF_SECONDS = 60 * 60;
 
 const GENERIC_OBJECT_RE = /(?:[这那](?:件|个)[^，。！？\n]{0,12}(?:衣服|东西|物品|商品|款式|事情|地方)|(?:奇怪的|某个?|某种|什么|一些|有些|不明的|乱七八糟的)(?:东西|事情|事|人|关系|因素|问题)|外物|任何(?:事|东西|事物)|\b(?:(?:this|that|some|strange|unknown|external|any)\s+(?:thing|matter|issue|place|factor)s?|something\s+(?:strange|unknown|external)|something|anything)\b)/i;
@@ -257,8 +258,12 @@ function sameBurstSplitDiagnostics(entries, messages) {
 
 function auditEntries(rawEntries, messages, { checkSplit = true } = {}) {
     if (!Array.isArray(rawEntries)) protocol.fail('scribe_invalid_contract');
+    const messageMap = new Map((messages || []).map(message => [Number(message.id), message]));
     const entries = rawEntries.map(entry => coalesceDuplicateEvidence(entry, messages));
-    const hard = entries.map((entry, index) => ({ index, reason: incompleteBodyReason(entry?.body) }))
+    const hard = entries.map((entry, index) => ({
+        index,
+        reason: incompleteBodyReason(entry?.body) || thirdPartySpeculationLeakReason(entry, messageMap),
+    }))
         .filter(item => item.reason);
     const split = checkSplit ? sameBurstSplitDiagnostics(entries, messages) : [];
     return { entries, hard, split };
@@ -268,6 +273,9 @@ function auditFeedback(audit) {
     const parts = [];
     if (audit.split.length) parts.push(`Sibling entries may be over-split: ${JSON.stringify(audit.split)}. Merge entries that concern the same object and future retrieval/update use; keep separate objects independent.`);
     if (audit.hard.length) parts.push(`These entries are not independently consumable: ${JSON.stringify(audit.hard)}. Restore the concrete object and scene from exact quotes, or omit them.`);
+    if (audit.hard.some(item => item.reason === 'scribe_third_party_assistant_speculation_forbidden')) {
+        parts.push('Do not cite assistant messages as evidence for domain=third_party entries; omit those entries or reclassify them as companion_opinion if appropriate.');
+    }
     return parts.join('\n');
 }
 
@@ -315,6 +323,7 @@ async function persist(messages, cursor, rawEntries, { advanceCursor = true, pro
     const next = { at: finalMessage.picked_up_at || finalMessage.timestamp, id: Number(finalMessage.id) };
     return db.transaction(() => {
         let written = 0;
+        const fragmentIds = [];
         for (const entry of entries) {
             const sourceIds = [...new Set(entry.sources.map(source => source.message_id))].sort((a, b) => a - b);
             const identity = protocol.hash({ contract: CONTRACT, sources: entry.sources.map(source => ({
@@ -337,8 +346,10 @@ async function persist(messages, cursor, rawEntries, { advanceCursor = true, pro
                         message_fingerprint: source.message_fingerprint,
                         speaker: source.speaker, source_time: source.source_time })) }), identity,
             );
+            const createdFragmentId = Number(fragmentResult.lastInsertRowid);
+            fragmentIds.push(createdFragmentId);
             require('./memoryFragmentEvidence').enqueueDirect(
-                db, Number(fragmentResult.lastInsertRowid), protocol.LIVE_JOB_PRIORITY);
+                db, createdFragmentId, protocol.LIVE_JOB_PRIORITY);
             written++;
         }
         let projectionsApplied = 0;
@@ -355,6 +366,7 @@ async function persist(messages, cursor, rawEntries, { advanceCursor = true, pro
         if (advanceCursor) db.prepare(`INSERT INTO scribe_runs(processed_until,processed_until_id,messages_processed,fragments_written,status)
             VALUES(?,?,?,?, 'done')`).run(next.at, next.id, decoded.length, written);
         return { outcome: 'done', messages_processed: decoded.length, observations_written: written,
+            fragment_ids: fragmentIds,
             projections_applied: projectionsApplied, cursor: advanceCursor ? next : cursor, replay: !advanceCursor };
     })();
 }
@@ -377,7 +389,7 @@ async function runBatch(messages, cursor, { extractEntries = extract } = {}) {
 
 async function replayMessages(messageIds, { extractEntries = extract } = {}) {
     const ids = [...new Set((messageIds || []).map(Number))];
-    if (!ids.length || ids.length > 20 || ids.some(id => !Number.isSafeInteger(id) || id <= 0))
+    if (!ids.length || ids.length > MAX_REPLAY_MESSAGES || ids.some(id => !Number.isSafeInteger(id) || id <= 0))
         protocol.fail('scribe_replay_ids_invalid');
     const db = getDb();
     const marks = ids.map(() => '?').join(',');

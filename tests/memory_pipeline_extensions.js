@@ -209,14 +209,24 @@ async function main() {
     const prepared = await release.prepare(db, { transport });
     assert.equal(prepared.ready, true);
     assert.equal(readMode.get(db), 'legacy');
-    release.activate(db);
-    assert.equal(readMode.requested(db), 'verified');
-    assert.equal(readMode.get(db), 'verified');
+    // status === 'ready' 阶段仍严格校验 digest，投影变动必须阻止激活
     const factsProjection = db.prepare("SELECT * FROM memory_search_projection WHERE projection_key=?")
         .get(`profile:${entityId}:facts`);
     search.put(db, factsProjection.projection_key, 'profile', entityId, 'facts', factsProjection.revision + 1,
+        protocol.hash('changed before activate'), 'River: changed before activate', { field: 'facts' });
+    assert.equal(release.isReady(db), false);
+    assert.throws(() => release.activate(db), /verified_release_not_ready/);
+    // 重新排空并 prepare 后激活
+    await vectors.drain(db, { limit: 50, transport, embed: async () => [0.1, 0.2] });
+    const reprepared = await release.prepare(db, { transport });
+    assert.equal(reprepared.ready, true);
+    release.activate(db);
+    assert.equal(readMode.requested(db), 'verified');
+    assert.equal(readMode.get(db), 'verified');
+    // status === 'activated' 阶段发布新/更新投影不再掉回 blocked
+    search.put(db, factsProjection.projection_key, 'profile', entityId, 'facts', factsProjection.revision + 2,
         protocol.hash('changed publication'), 'River: changed publication', { field: 'facts' });
-    assert.equal(readMode.get(db), 'blocked');
+    assert.equal(readMode.get(db), 'verified');
     release.rollback(db);
     assert.equal(readMode.requested(db), 'legacy');
 

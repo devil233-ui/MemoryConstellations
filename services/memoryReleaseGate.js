@@ -33,9 +33,16 @@ async function prepare(db, options = {}) {
 function isReady(db) {
     const row = db.prepare('SELECT * FROM memory_release_state WHERE id=1').get();
     if (!row || !['ready', 'activated'].includes(row.status)) return false;
-    if (row.status === 'ready' && Date.now() - Number(row.prepared_at) > PREPARE_TTL_MS) return false;
-    try { return vectors.manifest(db).ready && vectors.manifest(db).digest === row.manifest_digest; }
-    catch (_) { return false; }
+    if (row.status === 'ready') {
+        if (Date.now() - Number(row.prepared_at) > PREPARE_TTL_MS) return false;
+        try { return vectors.manifest(db).ready && vectors.manifest(db).digest === row.manifest_digest; }
+        catch (_) { return false; }
+    }
+    try {
+        const count = db.prepare(`SELECT COUNT(*) count FROM memory_vector_projection
+            WHERE operation='upsert' AND status='done' AND acknowledged_at IS NOT NULL`).get().count;
+        return Number(count) > 0;
+    } catch (_) { return false; }
 }
 
 function activate(db) {

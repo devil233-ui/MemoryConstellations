@@ -37,19 +37,28 @@ function configuredBackend(options = {}, db = null) {
 async function drainReviews(db, backend, limit, target = {}) {
     const result = {};
     const executor = require('./memoryCodexExecutor');
+    const rawBackfill = process.env.MEMORY_MAINTENANCE_BACKFILL_LIMIT;
+    const parsedBackfill = rawBackfill === undefined || rawBackfill === '' ? 2 : Number(rawBackfill);
+    const backfillCap = Number.isFinite(parsedBackfill) ? Math.max(0, parsedBackfill) : 2;
     for (const stage of REVIEW_STAGES) {
         const rows = await executor.runLeased(db, stage, backend,
             { limit, priorityBand: 'current', ...target });
+        if (rows.some(r => r.rate_limited === true)) {
+            if (rows.length) result[stage] = rows;
+            break;
+        }
         // 2026-12-16：current 带领完还有余量就领 backfill 带（priority < LIVE_JOB_PRIORITY）。
         // 上游只领 current，而 constellation_admission 等阶段会排出 priority=-1 的 backfill 作业，
         // 这些作业原本永远没人领，导致新星座停在 identity_resolved、画像 projection 一直不 eligible。
-        const remaining = Math.max(0, limit - rows.length);
+        // 2026-12-24：收紧单阶段 backfill 上限（默认 2），并在遇到 429 时立即中止本轮。
+        const remaining = Math.min(Math.max(0, limit - rows.length), backfillCap);
         const backfill = remaining > 0
             ? await executor.runLeased(db, stage, backend,
                 { limit: remaining, priorityBand: 'backfill', ...target })
             : [];
         const merged = rows.concat(backfill);
         if (merged.length) result[stage] = merged;
+        if (backfill.some(r => r.rate_limited === true)) break;
     }
     return result;
 }
@@ -87,7 +96,7 @@ async function execute(db, options = {}) {
         result.pipeline = await require('./memoryPipeline').tick(db, target);
         if (backend) {
             ensureForegroundIdle();
-            result.reviews = await drainReviews(db, backend, options.reviewLimit || 10, target);
+            result.reviews = await drainReviews(db, backend, options.reviewLimit || Number(process.env.MEMORY_MAINTENANCE_REVIEW_LIMIT) || 10, target);
             ensureForegroundIdle();
             result.pipeline_after_reviews = await require('./memoryPipeline').tick(db, target);
         } else {

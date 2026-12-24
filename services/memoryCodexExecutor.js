@@ -115,12 +115,28 @@ function assertMatchesJob(job, action) {
     if (proposedHash !== undefined && proposedHash !== job.input_hash) protocol.fail('codex_job_hash_mismatch');
 }
 
+function isRateLimitError(error) {
+    if (!error) return false;
+    if (error.response?.status === 429 || error.status === 429) return true;
+    let detail = String(error.message || '');
+    try {
+        if (error.response?.data !== undefined) detail += ' ' + JSON.stringify(error.response.data);
+    } catch (_) {}
+    return /\b429\b|rate.?limit|rpm_limit_exceeded/i.test(detail);
+}
+
 async function runLeased(db, stage, backend, { limit = 10, priorityBand = 'current',
     targetType = null, targetId = null, discoveryOptions = null } = {}) {
     if (!backend || typeof backend.propose !== 'function') protocol.fail('codex_backend_invalid');
     const jobs = protocol.leaseJobs(db, stage, { limit, priorityBand, targetType, targetId });
+    const rawPace = process.env.MEMORY_MAINTENANCE_PACE_MS;
+    const paceMs = backend.name === 'default_llm_http'
+        ? (rawPace === undefined || rawPace === '' ? 2500 : Math.max(0, Number(rawPace) || 0))
+        : 0;
+    let llmCalls = 0;
     const results = [];
-    for (const job of jobs) {
+    for (let idx = 0; idx < jobs.length; idx++) {
+        const job = jobs[idx];
         try {
             if (stage === 'fragment_classification') {
                 const available = classification.availability(db, job.target_id);
@@ -130,6 +146,15 @@ async function runLeased(db, stage, backend, { limit = 10, priorityBand = 'curre
                     continue;
                 }
             }
+            if (stage === 'node_review' && !protocol.eligible(db, job.target_id)) {
+                protocol.finishJob(db, job, 'skipped', 'node_review_claim_not_eligible');
+                results.push({ job_id: job.id, status: 'skipped', error: 'node_review_claim_not_eligible' });
+                continue;
+            }
+            if (paceMs > 0 && llmCalls > 0) {
+                await new Promise(resolve => setTimeout(resolve, paceMs));
+            }
+            llmCalls++;
             require('./memoryModelBudget').reserve(db, 'maintenance');
             const action = await backend.propose(await enrichedSnapshotForJob(db, job, { discoveryOptions }));
             policy.validate(action);
@@ -140,6 +165,18 @@ async function runLeased(db, stage, backend, { limit = 10, priorityBand = 'curre
                 unresolved ? result.reason : null);
             results.push({ job_id: job.id, status: unresolved ? 'needs_review' : 'done', result });
         } catch (error) {
+            if (isRateLimitError(error)) {
+                protocol.finishJob(db, job, 'retry', 'rate_limit_429', { retryMs: 60000 });
+                const releaseStmt = db.prepare(`UPDATE memory_jobs
+                    SET status='queued', lease_token=NULL, lease_until=NULL, attempts=MAX(0, attempts-1), updated_at=?
+                    WHERE id=? AND status='running' AND lease_token=?`);
+                const now = Date.now();
+                for (let rest = idx + 1; rest < jobs.length; rest++) {
+                    releaseStmt.run(now, jobs[rest].id, jobs[rest].lease_token);
+                }
+                results.push({ job_id: job.id, status: 'retry', error: 'rate_limit_429', rate_limited: true });
+                break;
+            }
             protocol.finishJob(db, job, error.code?.includes('cas') ? 'skipped' : 'needs_review', error.code || 'review_failed');
             results.push({ job_id: job.id, status: 'needs_review', error: error.code || error.message });
         }
@@ -147,4 +184,4 @@ async function runLeased(db, stage, backend, { limit = 10, priorityBand = 'curre
     return results;
 }
 
-module.exports = { apply, assertMatchesJob, snapshotForJob, enrichedSnapshotForJob, runLeased };
+module.exports = { apply, assertMatchesJob, snapshotForJob, enrichedSnapshotForJob, isRateLimitError, runLeased };
